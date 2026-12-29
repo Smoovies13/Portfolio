@@ -1,0 +1,516 @@
+extends Node3D
+## Owns the common scene tree, connection lifecycle, pose relay, and host-side prop grabs.
+## Sprint 1 is a private direct-IP prototype, not a secure public-lobby implementation.
+
+const PlayerScene := preload("res://scripts/player.gd")
+const Neighborhood := preload("res://scripts/neighborhood.gd")
+const RoundSystem := preload("res://scripts/round_system.gd")
+const GameHUD := preload("res://scripts/hud.gd")
+const MAX_PLAYERS := 8
+const POSE_INTERVAL := 0.05
+const PROP_INTERVAL := 0.10
+
+var world
+var round_system
+var hud
+var players_root: Node3D
+var menu_camera: Camera3D
+var roster: Dictionary = {}
+var players: Dictionary = {}
+var _props: Dictionary = {}
+var _initial_transforms: Dictionary = {}
+var _held: Dictionary = {}
+var _networked := false
+var _connecting := false
+var _playing := false
+var _connection_elapsed := 0.0
+var _pose_elapsed := 0.0
+var _prop_elapsed := 0.0
+var _qa_mode := ""
+var _qa_elapsed := 0.0
+var _qa_peak := 0
+var _qa_pose_seen := false
+var _qa_moved := false
+
+func _ready() -> void:
+	_bind_inputs()
+	world = Neighborhood.new()
+	world.name = "World"
+	add_child(world)
+	world.build()
+	world.set_evening(0.08)
+	players_root = Node3D.new()
+	players_root.name = "Players"
+	add_child(players_root)
+	round_system = RoundSystem.new()
+	round_system.name = "RoundSystem"
+	add_child(round_system)
+	round_system.setup(world, players_root)
+	hud = GameHUD.new()
+	hud.name = "HUD"
+	add_child(hud)
+	hud.setup(round_system)
+	hud.host_requested.connect(_host)
+	hud.join_requested.connect(_join)
+	hud.solo_requested.connect(_solo)
+	hud.resume_requested.connect(_resume)
+	hud.restart_requested.connect(_restart)
+	hud.leave_requested.connect(_leave)
+	hud.show_menu()
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	menu_camera = Camera3D.new()
+	menu_camera.name = "TitleCamera"
+	add_child(menu_camera)
+	menu_camera.position = Vector3(-24.0, 7.8, 2.0)
+	menu_camera.look_at(Vector3(12.0,1.8,0.0))
+	menu_camera.fov = 72.0
+	menu_camera.current = true
+	_cache_props()
+	multiplayer.peer_connected.connect(_on_peer_connected)
+	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+	multiplayer.connected_to_server.connect(_on_connected)
+	multiplayer.connection_failed.connect(_on_connection_failed)
+	multiplayer.server_disconnected.connect(_on_server_disconnected)
+	var arguments := OS.get_cmdline_user_args()
+	if "--qa-solo" in arguments:
+		_qa_mode = "solo"
+		_solo.call_deferred()
+	elif "--qa-host" in arguments:
+		_qa_mode = "host"
+		_host.call_deferred(24569)
+	elif "--qa-client" in arguments:
+		_qa_mode = "client"
+		_join.call_deferred("127.0.0.1",24569)
+
+func _bind_inputs() -> void:
+	var actions := {"move_forward":KEY_W,"move_back":KEY_S,"move_left":KEY_A,"move_right":KEY_D,"sprint":KEY_SHIFT,"jump":KEY_SPACE,"crouch":KEY_CTRL,"throw_prop":KEY_F,"flop":KEY_R}
+	for action: String in actions:
+		if not InputMap.has_action(action):
+			InputMap.add_action(action)
+			var key := InputEventKey.new()
+			key.physical_keycode = actions[action]
+			InputMap.action_add_event(action,key)
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not _playing:
+		return
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+		if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+			hud.show_menu()
+		else:
+			_resume()
+		get_viewport().set_input_as_handled()
+
+func _physics_process(delta: float) -> void:
+	if _connecting:
+		_connection_elapsed += delta
+		if _connection_elapsed > 14.0:
+			_return_to_menu("Connection timed out. Check the host address, UDP port, firewall, and whether the host is still in the lobby.")
+	if _playing:
+		var local = players.get(_local_id())
+		if local != null:
+			local.controls_enabled = Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+			if _networked:
+				_pose_elapsed += delta
+				if _pose_elapsed >= POSE_INTERVAL:
+					_pose_elapsed = 0.0
+					_send_pose(local)
+		if not _networked or multiplayer.is_server():
+			_update_grabs()
+			if _networked:
+				_prop_elapsed += delta
+				if _prop_elapsed >= PROP_INTERVAL:
+					_prop_elapsed = 0.0
+					_send_props()
+	if not _qa_mode.is_empty():
+		_qa_tick(delta)
+
+func _local_id() -> int:
+	return multiplayer.get_unique_id() if _networked else 1
+
+func _solo() -> void:
+	if _playing or _connecting:
+		return
+	_networked = false
+	_connecting = false
+	_apply_roster({1:0})
+	_reset_props()
+	round_system.start_day()
+	_enter_game("Solo practice · no network needed")
+
+func _host(port: int) -> void:
+	if _playing or _connecting:
+		return
+	if port < 1 or port > 65535:
+		hud.set_network_status("Enter a valid UDP port (1–65535).")
+		return
+	var peer := ENetMultiplayerPeer.new()
+	var err := peer.create_server(port, MAX_PLAYERS - 1)
+	if err != OK:
+		hud.set_network_status("Could not host on UDP %d. Port unavailable (%s)." % [port,error_string(err)])
+		return
+	multiplayer.multiplayer_peer = peer
+	_networked = true
+	_connecting = false
+	_apply_roster({1:0})
+	_reset_props()
+	round_system.start_day()
+	_enter_game("Hosting · UDP %d · %s" % [port,_lan_address()])
+	hud.set_network_status("Host ready. LAN friends can join with %s and UDP port %d." % [_lan_address(),port])
+
+func _join(address: String, port: int) -> void:
+	if _playing or _connecting:
+		return
+	var host := address.strip_edges()
+	if port < 1 or port > 65535:
+		hud.set_network_status("Enter a valid UDP port (1–65535).")
+		return
+	if host.is_empty() or host.contains("://") or host.contains("/") or host.contains(" "):
+		hud.set_network_status("Enter a bare IP address or hostname; do not include http:// or a port.")
+		return
+	var resolved := host
+	if not host.is_valid_ip_address():
+		resolved = IP.resolve_hostname(host, IP.TYPE_ANY)
+	if resolved.is_empty() or not resolved.is_valid_ip_address():
+		hud.set_network_status("Could not resolve that address. Check the host IP or hostname.")
+		return
+	var peer := ENetMultiplayerPeer.new()
+	var err := peer.create_client(resolved, port)
+	if err != OK:
+		hud.set_network_status("Could not open connection: %s." % error_string(err))
+		return
+	_networked = true
+	_connecting = true
+	_connection_elapsed = 0.0
+	multiplayer.multiplayer_peer = peer
+	_freeze_client_props()
+	hud.set_network_status("Connecting to %s:%d…" % [host,port])
+
+func _lan_address() -> String:
+	var best := "127.0.0.1"
+	for address: String in IP.get_local_addresses():
+		if address.begins_with("192.168.") or address.begins_with("10.") or address.begins_with("172."):
+			return address
+		if not address.contains(":") and not address.begins_with("127.") and not address.begins_with("169.254."):
+			best = address
+	return best
+
+func _enter_game(info: String) -> void:
+	_playing = true
+	_connecting = false
+	hud.set_lobby_info(info)
+	hud.enter_game()
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	var p = players.get(_local_id())
+	if p != null:
+		p.controls_enabled = true
+		if p.get("_camera") != null:
+			p.get("_camera").current = true
+
+func _resume() -> void:
+	if _playing:
+		hud.enter_game()
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _leave() -> void:
+	_return_to_menu("Session left. Ready for another summer day.")
+
+func _return_to_menu(message: String) -> void:
+	# Stop callbacks from the old peer before replacing it.
+	_playing = false
+	_connecting = false
+	_networked = false
+	_clear_grabs()
+	if multiplayer.multiplayer_peer != null:
+		multiplayer.multiplayer_peer.close()
+		multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	_clear_players()
+	round_system.reset_day()
+	_reset_props()
+	world.set_evening(0.08)
+	menu_camera.current = true
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	hud.reset_to_title()
+	hud.set_network_status(message)
+
+func _restart() -> void:
+	if not _playing or (_networked and not multiplayer.is_server()):
+		return
+	_reset_scene_players()
+	_reset_props()
+	round_system.start_day()
+	if _networked:
+		_reset_remote_scene.rpc()
+	hud.enter_game()
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+@rpc("authority","call_remote","reliable")
+func _reset_remote_scene() -> void:
+	_reset_scene_players()
+	hud.enter_game()
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _reset_scene_players() -> void:
+	_clear_grabs()
+	for id in players:
+		var p = players[id]
+		p.teleport(world.get_spawn(p.slot))
+		p.rotation.y = PI if world.get_spawn(p.slot).z < 0.0 else 0.0
+		p.ragdoll_count = 0
+		p.hands = 0
+		p.visual_flop = 0.0
+
+func _on_connected() -> void:
+	if not _networked:
+		return
+	hud.set_network_status("Connected. Syncing the neighborhood…")
+
+func _on_connection_failed() -> void:
+	_return_to_menu("Failed to connect. Check that the host is running and that the selected UDP port is reachable.")
+
+func _on_server_disconnected() -> void:
+	_return_to_menu("The host disconnected. Your session has ended.")
+
+func _on_peer_connected(id: int) -> void:
+	if not _networked or not multiplayer.is_server():
+		return
+	var next_roster := roster.duplicate()
+	var slot := -1
+	for i in range(MAX_PLAYERS):
+		if not next_roster.values().has(i):
+			slot = i
+			break
+	if slot < 0:
+		multiplayer.multiplayer_peer.disconnect_peer(id)
+		return
+	next_roster[id] = slot
+	_apply_roster(next_roster)
+	_receive_roster.rpc(roster)
+	round_system.sync_peer(id)
+	_send_props()
+
+func _on_peer_disconnected(id: int) -> void:
+	if not _networked or not multiplayer.is_server():
+		return
+	_release_for_peer(id)
+	var next_roster := roster.duplicate()
+	next_roster.erase(id)
+	_apply_roster(next_roster)
+	_receive_roster.rpc(roster)
+
+@rpc("authority","call_remote","reliable")
+func _receive_roster(new_roster: Dictionary) -> void:
+	_apply_roster(new_roster)
+	if not _playing and players.has(_local_id()):
+		_enter_game("Connected · direct-IP lobby")
+
+func _apply_roster(new_roster: Dictionary) -> void:
+	var old_ids := players.keys()
+	for id in old_ids:
+		if not new_roster.has(id):
+			var old_player: Node = players[id]
+			_release_for_peer(id)
+			players_root.remove_child(old_player)
+			old_player.queue_free()
+			players.erase(id)
+	roster = new_roster.duplicate()
+	for id in roster:
+		if players.has(id):
+			continue
+		var p = PlayerScene.new()
+		p.name = str(id)
+		p.slot = int(roster[id])
+		p.display_name = "Kid %02d" % (p.slot+1)
+		p.is_local = int(id) == _local_id()
+		p.position = world.get_spawn(p.slot)
+		p.rotation.y = PI if p.position.z < 0.0 else 0.0
+		p.grab_requested.connect(_local_grab)
+		p.release_requested.connect(_local_release)
+		p.throw_requested.connect(_local_throw)
+		players_root.add_child(p)
+		players[id] = p
+
+func _clear_players() -> void:
+	for node in players_root.get_children():
+		players_root.remove_child(node)
+		node.queue_free()
+	players.clear()
+	roster.clear()
+
+func _send_pose(p) -> void:
+	if multiplayer.is_server():
+		_receive_pose.rpc(1,p.global_position,p.rotation.y,p.network_pitch,p.velocity,p.hands,p.visual_flop,p.ragdoll_count)
+	else:
+		_submit_pose.rpc_id(1,p.global_position,p.rotation.y,p.network_pitch,p.velocity,p.hands,p.visual_flop,p.ragdoll_count)
+
+@rpc("any_peer","call_remote","unreliable_ordered",1)
+func _submit_pose(pos: Vector3, yaw: float, pitch: float, vel: Vector3, hands: int, flop: float, count: int) -> void:
+	if not multiplayer.is_server():
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id) or not pos.is_finite() or not vel.is_finite() or not is_finite(yaw) or not is_finite(pitch):
+		return
+	if absf(pos.x) > 55.0 or absf(pos.z) > 45.0 or pos.y > 25.0 or pos.y < -10.0:
+		return
+	pitch = clampf(pitch,-1.43,1.43)
+	vel = vel.limit_length(35.0)
+	players[id].apply_remote(pos,yaw,pitch,vel,hands,flop,count)
+	_receive_pose.rpc(id,pos,yaw,pitch,vel,hands,flop,count)
+
+@rpc("authority","call_remote","unreliable_ordered",1)
+func _receive_pose(id: int, pos: Vector3, yaw: float, pitch: float, vel: Vector3, hands: int, flop: float, count: int) -> void:
+	if players.has(id) and id != _local_id():
+		players[id].apply_remote(pos,yaw,pitch,vel,hands,flop,count)
+
+func _cache_props() -> void:
+	for prop in get_tree().get_nodes_in_group("grab_prop"):
+		if prop is RigidBody3D and world.is_ancestor_of(prop):
+			var path := str(world.get_path_to(prop))
+			_props[path] = prop
+			_initial_transforms[path] = prop.global_transform
+
+func _freeze_client_props() -> void:
+	for prop in _props.values():
+		prop.freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
+		prop.freeze = true
+
+func _reset_props() -> void:
+	_clear_grabs()
+	for path in _props:
+		var prop: RigidBody3D = _props[path]
+		prop.freeze = true
+		prop.global_transform = _initial_transforms[path]
+		prop.linear_velocity = Vector3.ZERO
+		prop.angular_velocity = Vector3.ZERO
+		prop.freeze = _networked and not multiplayer.is_server()
+		prop.sleeping = false
+
+func _local_grab(hand: int, prop: RigidBody3D) -> void:
+	var path := str(world.get_path_to(prop))
+	if _networked and not multiplayer.is_server():
+		_request_grab.rpc_id(1,hand,path)
+	else:
+		_take_grab(_local_id(),hand,path)
+
+func _local_release(hand: int) -> void:
+	if _networked and not multiplayer.is_server():
+		_request_release.rpc_id(1,hand,false)
+	else:
+		_release_grab(_local_id(),hand,false)
+
+func _local_throw(hand: int) -> void:
+	if _networked and not multiplayer.is_server():
+		_request_release.rpc_id(1,hand,true)
+	else:
+		_release_grab(_local_id(),hand,true)
+
+@rpc("any_peer","call_remote","reliable")
+func _request_grab(hand: int, path: String) -> void:
+	if multiplayer.is_server():
+		_take_grab(multiplayer.get_remote_sender_id(),hand,path)
+
+@rpc("any_peer","call_remote","reliable")
+func _request_release(hand: int, toss: bool) -> void:
+	if multiplayer.is_server():
+		_release_grab(multiplayer.get_remote_sender_id(),hand,toss)
+
+func _grab_key(id: int, hand: int) -> String:
+	return "%d:%d" % [id, hand]
+
+func _take_grab(id: int, hand: int, path: String) -> void:
+	if hand < 0 or hand > 1 or not players.has(id) or not _props.has(path):
+		return
+	var p = players[id]
+	var prop: RigidBody3D = _props[path]
+	if p.global_position.distance_to(prop.global_position) > 3.25:
+		return
+	for info in _held.values():
+		if info.path == path:
+			return
+	_release_grab(id,hand,false)
+	_held[_grab_key(id,hand)] = {"id":id,"hand":hand,"path":path,"gravity":prop.gravity_scale}
+	prop.gravity_scale = 0.3
+	prop.sleeping = false
+
+func _release_grab(id: int, hand: int, toss: bool) -> void:
+	var key := _grab_key(id,hand)
+	if not _held.has(key):
+		return
+	var info: Dictionary = _held[key]
+	_held.erase(key)
+	if not _props.has(info.path):
+		return
+	var prop: RigidBody3D = _props[info.path]
+	prop.gravity_scale = info.gravity
+	if toss and players.has(id):
+		var aim: Vector3 = players[id].aim_direction()
+		prop.apply_central_impulse((aim*9.0+Vector3.UP*2.0)*prop.mass)
+		prop.apply_torque_impulse(Vector3(0.4,0.8,0.5)*prop.mass)
+
+func _release_for_peer(id: int) -> void:
+	_release_grab(id,0,false)
+	_release_grab(id,1,false)
+
+func _clear_grabs() -> void:
+	for info in _held.values():
+		if _props.has(info.path):
+			_props[info.path].gravity_scale = info.gravity
+	_held.clear()
+
+func _update_grabs() -> void:
+	for key in _held.keys():
+		var info: Dictionary = _held[key]
+		if not players.has(info.id) or not _props.has(info.path):
+			_release_grab(info.id,info.hand,false)
+			continue
+		var p = players[info.id]
+		var target: Vector3 = p.hold_target(info.hand)
+		var prop: RigidBody3D = _props[info.path]
+		var diff := target-prop.global_position
+		if diff.length() > 4.5:
+			_release_grab(info.id,info.hand,false)
+			continue
+		var force := (diff*75.0-prop.linear_velocity*10.0).limit_length(230.0)*prop.mass
+		prop.apply_central_force(force)
+		prop.sleeping = false
+
+func _send_props() -> void:
+	var poses := {}
+	for path in _props:
+		var prop: RigidBody3D = _props[path]
+		poses[path] = prop.global_transform
+	_receive_props.rpc(poses)
+
+@rpc("authority","call_remote","unreliable_ordered",2)
+func _receive_props(poses: Dictionary) -> void:
+	for path in poses:
+		if _props.has(path):
+			_props[path].global_transform = poses[path]
+
+func _qa_tick(delta: float) -> void:
+	_qa_elapsed += delta
+	_qa_peak = maxi(_qa_peak,players.size())
+	if _qa_mode == "client" and _playing and _qa_elapsed > 2.0 and not _qa_moved:
+		var local = players.get(_local_id())
+		if local != null:
+			local.teleport(world.get_spawn(local.slot) + Vector3(1.4,0.05,0.0))
+			_qa_moved = true
+	if _qa_mode == "host":
+		for id in players:
+			if id != 1:
+				var remote = players[id]
+				var spawn: Vector3 = world.get_spawn(remote.slot)
+				if absf(remote.global_position.x-spawn.x) > 0.8:
+					_qa_pose_seen = true
+	if _qa_elapsed < (8.0 if _qa_mode == "host" else 5.0):
+		return
+	var required := 1 if _qa_mode == "solo" else 2
+	var ok: bool = _playing and _qa_peak >= required and players.has(_local_id()) and round_system.active
+	if _qa_mode == "host":
+		ok = ok and _qa_pose_seen
+	elif _qa_mode == "client":
+		ok = ok and _qa_moved and players.size() == 2
+	print("STREET_LIGHTS_QA mode=",_qa_mode," players=",players.size()," peak=",_qa_peak," local=",_local_id()," props=",_props.size()," pose_seen=",_qa_pose_seen," pass=",ok)
+	_qa_mode = ""
+	get_tree().quit(0 if ok else 1)

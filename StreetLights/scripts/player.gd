@@ -1,0 +1,363 @@
+extends CharacterBody3D
+## First-person controller: predictable capsule motor with a playful, spring-driven visual body.
+## Remote avatars follow network targets; gameplay never relies on the visual limbs' positions.
+
+signal grab_requested(hand: int, prop: RigidBody3D)
+signal release_requested(hand: int)
+signal throw_requested(hand: int)
+
+const WALK := 5.2
+const SPRINT := 8.0
+const CROUCH := 2.6
+const JUMP := 5.7
+const REACH := 2.2
+const MAX_PITCH := 1.43
+
+var slot: int = 0
+var display_name: String = "Kid"
+var is_local: bool = false
+var controls_enabled: bool = false
+var network_pitch: float = 0.0
+var visual_flop: float = 0.0
+var ragdoll_count: int = 0
+var hands: int = 0
+var _target_pos: Vector3
+var _target_yaw: float
+var _target_pitch: float
+var _target_vel: Vector3
+var _has_target: bool = false
+var _phase: float = 0.0
+var _stumble: float = 0.0
+var _flail_seed: float = 0.0
+var _previous_grounded: bool = true
+var _previous_velocity: Vector3
+var _look: Node3D
+var _body: Node3D
+var _camera: Camera3D
+var _collider: CollisionShape3D
+var _capsule: CapsuleShape3D
+var _arm_meshes: Array[MeshInstance3D] = []
+var _arm_elbows := [Vector3.ZERO, Vector3.ZERO]
+var _arm_hands := [Vector3.ZERO, Vector3.ZERO]
+var _arm_evel := [Vector3.ZERO, Vector3.ZERO]
+var _arm_hvel := [Vector3.ZERO, Vector3.ZERO]
+var _leg_meshes: Array[MeshInstance3D] = []
+var _shoes: Array[MeshInstance3D] = []
+var _hands_meshes: Array[MeshInstance3D] = []
+var _shirt: StandardMaterial3D
+var _skin: StandardMaterial3D
+var _pants: StandardMaterial3D
+var _shoe_material: StandardMaterial3D
+
+func _ready() -> void:
+	collision_layer = 2
+	collision_mask = 1 if is_local else 0
+	_capsule = CapsuleShape3D.new()
+	_capsule.radius = 0.30
+	_capsule.height = 1.55
+	_collider = CollisionShape3D.new()
+	_collider.shape = _capsule
+	_collider.position.y = 0.775
+	add_child(_collider)
+	floor_snap_length = 0.30
+	floor_max_angle = deg_to_rad(48.0)
+	_flail_seed = float(slot) * 1.6
+	_look = Node3D.new()
+	_look.name = "Look"
+	_look.position.y = 1.49
+	add_child(_look)
+	if is_local:
+		_camera = Camera3D.new()
+		_camera.name = "Camera"
+		_camera.fov = 87.0
+		_camera.near = 0.045
+		_camera.current = true
+		_look.add_child(_camera)
+	_build_avatar()
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not is_local or not controls_enabled:
+		return
+	if event is InputEventMouseMotion:
+		rotation.y -= event.relative.x * 0.0024
+		network_pitch = clampf(network_pitch - event.relative.y * 0.0024, -MAX_PITCH, MAX_PITCH)
+		_look.rotation.x = network_pitch
+	elif event is InputEventMouseButton:
+		var hand: int = -1
+		if event.button_index == MOUSE_BUTTON_LEFT:
+			hand = 0
+		elif event.button_index == MOUSE_BUTTON_RIGHT:
+			hand = 1
+		if hand < 0:
+			return
+		if event.pressed:
+			hands |= 1 << hand
+			_try_grab(hand)
+		else:
+			hands &= ~(1 << hand)
+			release_requested.emit(hand)
+	if event.is_action_pressed("throw_prop"):
+		for hand in range(2):
+			if (hands & (1 << hand)) != 0:
+				throw_requested.emit(hand)
+		hands = 0
+	if event.is_action_pressed("flop"):
+		start_stumble(0.85)
+
+func _physics_process(delta: float) -> void:
+	if is_local:
+		_move_local(delta)
+	else:
+		_animate_remote(delta)
+	_animate_body(delta)
+
+func _move_local(delta: float) -> void:
+	if not controls_enabled and hands != 0:
+		for h in range(2):
+			release_requested.emit(h)
+		hands = 0
+	var grounded := is_on_floor()
+	var direction := Vector2.ZERO
+	var crouched := false
+	var sprinting := false
+	if controls_enabled:
+		direction = Input.get_vector("move_left", "move_right", "move_forward", "move_back")
+		crouched = Input.is_action_pressed("crouch")
+		sprinting = Input.is_action_pressed("sprint")
+	var desired_height := 1.03 if crouched else 1.55
+	_capsule.height = move_toward(_capsule.height, desired_height, delta * 3.0)
+	_collider.position.y = _capsule.height * 0.5
+	_look.position.y = lerpf(_look.position.y, 0.97 if crouched else 1.49, clampf(delta * 15.0, 0.0, 1.0))
+	var target_speed := CROUCH if crouched else (SPRINT if sprinting else WALK)
+	var desired := global_transform.basis * Vector3(direction.x, 0.0, direction.y)
+	if desired.length_squared() > 1.0:
+		desired = desired.normalized()
+	if _stumble > 0.0:
+		_stumble = move_toward(_stumble, 0.0, delta)
+		desired *= 0.18
+	visual_flop = lerpf(visual_flop, 1.0 if _stumble > 0.0 else 0.0, clampf(delta * 11.0, 0.0, 1.0))
+	var acceleration := 27.0 if grounded else 9.0
+	velocity.x = move_toward(velocity.x, desired.x * target_speed, acceleration * delta)
+	velocity.z = move_toward(velocity.z, desired.z * target_speed, acceleration * delta)
+	if not grounded:
+		velocity.y -= 15.0 * delta
+	elif controls_enabled and Input.is_action_just_pressed("jump") and not crouched and _stumble <= 0:
+		velocity.y = JUMP
+	else:
+		velocity.y = -0.35
+	_previous_velocity = velocity
+	move_and_slide()
+	# Strong impacts create a visible flop but never spin or roll the camera.
+	var horizontal_before := Vector2(_previous_velocity.x, _previous_velocity.z).length()
+	var horizontal_after := Vector2(velocity.x, velocity.z).length()
+	if _stumble <= 0.0 and sprinting and horizontal_before > 6.5 and horizontal_after < 2.0:
+		for i in range(get_slide_collision_count()):
+			if absf(get_slide_collision(i).get_normal().y) < 0.40:
+				start_stumble(0.62)
+				break
+	if not _previous_grounded and is_on_floor() and _previous_velocity.y < -10.5:
+		start_stumble(0.72)
+	_previous_grounded = is_on_floor()
+	if global_position.y < -10.0:
+		global_position = Vector3(0.0, 2.0, 0.0)
+		velocity = Vector3.ZERO
+
+func start_stumble(duration: float) -> void:
+	if _stumble <= 0.05:
+		ragdoll_count += 1
+	_stumble = maxf(duration, _stumble)
+	visual_flop = 1.0
+
+func teleport(pos: Vector3) -> void:
+	global_position = pos
+	velocity = Vector3.ZERO
+	_target_pos = pos
+	_has_target = false
+
+func apply_remote(pos: Vector3, yaw: float, pitch: float, vel: Vector3, hand_bits: int, flop: float, count: int) -> void:
+	if is_local:
+		return
+	if not _has_target or global_position.distance_to(pos) > 10.0:
+		global_position = pos
+		rotation.y = yaw
+	_has_target = true
+	_target_pos = pos
+	_target_yaw = yaw
+	_target_pitch = pitch
+	_target_vel = vel
+	hands = hand_bits & 3
+	visual_flop = clampf(flop, 0.0, 1.0)
+	ragdoll_count = count
+
+func _animate_remote(delta: float) -> void:
+	if not _has_target:
+		return
+	var blend := clampf(delta * 15.0, 0.0, 1.0)
+	global_position = global_position.lerp(_target_pos, blend)
+	rotation.y = lerp_angle(rotation.y, _target_yaw, blend)
+	network_pitch = lerpf(network_pitch, _target_pitch, blend)
+	velocity = velocity.lerp(_target_vel, blend)
+
+func _try_grab(hand: int) -> void:
+	var origin := _look.global_position
+	var end := origin - _look.global_basis.z * REACH
+	var ray := PhysicsRayQueryParameters3D.create(origin, end, 1, [get_rid()])
+	var hit := get_world_3d().direct_space_state.intersect_ray(ray)
+	if hit.is_empty():
+		return
+	var prop := hit.get("collider") as RigidBody3D
+	if prop != null and prop.is_in_group("grab_prop"):
+		grab_requested.emit(hand, prop)
+
+func aim_direction() -> Vector3:
+	var pitch_basis := Basis(Vector3.RIGHT, network_pitch)
+	return (global_basis * pitch_basis * Vector3.FORWARD).normalized()
+
+func hold_target(hand: int) -> Vector3:
+	var side := -0.30 if hand == 0 else 0.30
+	return global_position + Vector3(0.0, 1.25, 0.0) + aim_direction() * 1.28 + global_basis.x * side
+
+func _mat(color: Color, rough: float = 0.86) -> StandardMaterial3D:
+	var material := StandardMaterial3D.new()
+	material.albedo_color = color
+	material.roughness = rough
+	return material
+
+func _mesh(mesh: Mesh, material: Material, pos: Vector3, owner_node: Node3D) -> MeshInstance3D:
+	var instance := MeshInstance3D.new()
+	instance.mesh = mesh
+	instance.material_override = material
+	instance.position = pos
+	owner_node.add_child(instance)
+	if is_local:
+		instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return instance
+
+func _sphere(size: Vector3, material: Material, pos: Vector3, owner_node: Node3D) -> MeshInstance3D:
+	var mesh := SphereMesh.new()
+	mesh.radius = 0.5
+	mesh.height = 1.0
+	mesh.radial_segments = 12
+	mesh.rings = 6
+	var instance := _mesh(mesh, material, pos, owner_node)
+	instance.scale = size
+	return instance
+
+func _limb(material: Material, radius: float) -> MeshInstance3D:
+	var tube := CylinderMesh.new()
+	tube.height = 1.0
+	tube.top_radius = radius
+	tube.bottom_radius = radius * 0.92
+	tube.radial_segments = 10
+	return _mesh(tube, material, Vector3.ZERO, _body)
+
+func _segment(part: MeshInstance3D, a: Vector3, b: Vector3) -> void:
+	var diff := b - a
+	var length := maxf(diff.length(), 0.001)
+	var y := diff / length
+	var x := y.cross(Vector3.FORWARD)
+	if x.length_squared() < 0.0001:
+		x = y.cross(Vector3.RIGHT)
+	x = x.normalized()
+	var z := x.cross(y).normalized()
+	part.transform = Transform3D(Basis(x, y*length, z), (a+b)*0.5)
+
+func _build_avatar() -> void:
+	_body = Node3D.new()
+	_body.name = "RubberBody"
+	add_child(_body)
+	var shirts := [Color("#ef7659"), Color("#3a9aab"), Color("#e4bc4d"), Color("#9f77be"), Color("#76a65d"), Color("#ee94ac"), Color("#526b9f"), Color("#d98d47")]
+	var skin := [Color("#e5ad7e"), Color("#98623d"), Color("#f1c49a"), Color("#bb7e54")]
+	_shirt = _mat(shirts[posmod(slot,shirts.size())])
+	_skin = _mat(skin[posmod(slot,skin.size())])
+	_pants = _mat(Color("#41526a"))
+	_shoe_material = _mat(Color("#ede2c7"))
+	var torso := CapsuleMesh.new()
+	torso.radius = .25
+	torso.height = .63
+	torso.radial_segments = 12
+	torso.rings = 5
+	var torso_mesh := _mesh(torso, _shirt, Vector3(0.0, 1.02, 0.03), _body)
+	torso_mesh.scale.z = .65
+	_sphere(Vector3(.40,.27,.28), _pants, Vector3(0.0,.71,.02),_body)
+	if not is_local:
+		var face := Node3D.new()
+		face.position = Vector3(0.0,1.59,-.035)
+		_body.add_child(face)
+		_sphere(Vector3(.54,.59,.49),_skin,Vector3.ZERO,face)
+		_sphere(Vector3(.15,.095,.13),_skin,Vector3(0.0,-.02,-.27),face)
+		var white := _mat(Color("#fcf4e8"))
+		var dark := _mat(Color("#322d29"))
+		for side in [-1.0,1.0]:
+			_sphere(Vector3(.13,.17,.08),white,Vector3(side*.112,.055,-.219),face)
+			_sphere(Vector3(.051,.081,.04),dark,Vector3(side*.113,.05,-.264),face)
+			_sphere(Vector3(.12,.15,.10),_skin,Vector3(side*.275,-.04,0.01),face)
+		_sphere(Vector3(.17,.047,.032), dark, Vector3(0.0,-.128,-.218),face)
+		var cap := _mat(shirts[posmod(slot + 3,shirts.size())].darkened(.12))
+		_sphere(Vector3(.57,.23,.50),cap,Vector3(0.0,.245,.015),face)
+		var brim := BoxMesh.new()
+		brim.size = Vector3(.36,.045,.34)
+		_mesh(brim,cap,Vector3(0.0,.19,.23),face)
+		var tag := Label3D.new()
+		tag.text = display_name
+		tag.position.y = 2.12
+		tag.font_size = 38
+		tag.outline_size = 9
+		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		tag.no_depth_test = false
+		tag.pixel_size = 0.0045
+		add_child(tag)
+	for hand in range(2):
+		_arm_meshes.append(_limb(_shirt, .105))
+		_arm_meshes.append(_limb(_skin, .073))
+		_hands_meshes.append(_sphere(Vector3(.15,.20,.14),_skin,Vector3.ZERO,_body))
+		var side := -1.0 if hand == 0 else 1.0
+		_arm_elbows[hand] = Vector3(side*.32,.94,-.04)
+		_arm_hands[hand] = Vector3(side*.34,.69,-.14)
+	for i in range(2):
+		_leg_meshes.append(_limb(_pants,.12))
+		_leg_meshes.append(_limb(_pants,.092))
+		_shoes.append(_sphere(Vector3(.21,.17,.39),_shoe_material,Vector3.ZERO,_body))
+	_animate_body(.016)
+
+func _animate_body(delta: float) -> void:
+	var speed := Vector2(velocity.x,velocity.z).length()
+	var drive := clampf(speed / 6.0,0.0,1.25)
+	_phase += delta * (2.5 + drive*9.0)
+	var flop := visual_flop
+	_body.rotation.z = sin(_phase*.52 + _flail_seed)*.035*drive + sin(_phase*1.45)*.30*flop
+	_body.rotation.x = .08*drive + cos(_phase)*.20*flop
+	_body.position.y = -0.12*flop + sin(_phase*2.0)*.025*drive
+	for i in range(2):
+		var side := -1.0 if i == 0 else 1.0
+		var phase := _phase + float(i)*PI
+		var shoulder := Vector3(side*.235,1.23,.03)
+		var reaching := (hands & (1 << i)) != 0
+		var elbow_target := Vector3(side*(.34 + .11*drive),1.01 + sin(phase)*.16*drive,-.13 + cos(phase)*.27*drive)
+		var hand_target := Vector3(side*.36,.79 + sin(phase-.8)*.23*drive,-.27 + cos(phase-.9)*.31*drive)
+		if reaching:
+			var look_dir := Basis(Vector3.RIGHT,network_pitch)*Vector3.FORWARD
+			elbow_target = Vector3(side*.38,1.10,-.04) + look_dir*.36
+			hand_target = Vector3(side*.31,1.30,0.0) + look_dir*.82
+		elif is_local:
+			hand_target.z -= .12
+			elbow_target.z -= .04
+		elbow_target += Vector3(side*.20*sin(_phase*2.2),.10*cos(_phase*1.9),.15*sin(_phase*1.5))*flop
+		hand_target += Vector3(.29*sin(_phase*2.6+side),.38*cos(_phase*1.6+side),.35*sin(_phase*2.1))*flop
+		# Damped springs make the rubber arms follow late without destabilizing the motor.
+		_arm_evel[i] = (_arm_evel[i]+(elbow_target-_arm_elbows[i])*delta*75.0) * exp(-delta*7.0)
+		_arm_hvel[i] = (_arm_hvel[i]+(hand_target-_arm_hands[i])*delta*68.0) * exp(-delta*5.6)
+		_arm_elbows[i] += _arm_evel[i]*delta
+		_arm_hands[i] += _arm_hvel[i]*delta
+		_segment(_arm_meshes[i*2], shoulder, _arm_elbows[i])
+		_segment(_arm_meshes[i*2+1], _arm_elbows[i], _arm_hands[i])
+		_hands_meshes[i].position = _arm_hands[i]
+		var hip := Vector3(side*.13,.69,.015)
+		var knee := Vector3(side*.15,.37,-sin(phase)*.26*drive)
+		var foot := Vector3(side*.15,.085 + maxf(sin(phase),0.0)*.16*drive,-sin(phase)*.27*drive-.065)
+		knee.x += sin(phase*1.5)*.19*flop
+		foot.x += cos(phase*1.3)*.27*flop
+		_segment(_leg_meshes[i*2],hip,knee)
+		_segment(_leg_meshes[i*2+1],knee,foot+Vector3(0,.02,0))
+		_shoes[i].position = foot
+		_shoes[i].rotation.x = sin(phase)*.25*drive
