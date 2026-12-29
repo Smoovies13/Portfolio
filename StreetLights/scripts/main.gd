@@ -1,11 +1,12 @@
 extends Node3D
 ## Owns the common scene tree, connection lifecycle, pose relay, and host-side prop grabs.
-## Sprint 2 is a private direct-IP prototype, not a secure public-lobby implementation.
+## Sprint 3 is a private direct-IP prototype, not a secure public-lobby implementation.
 
 const PlayerScene := preload("res://scripts/player.gd")
 const Neighborhood := preload("res://scripts/neighborhood.gd")
 const RoundSystem := preload("res://scripts/round_system.gd")
 const GameHUD := preload("res://scripts/hud.gd")
+const GameAudio := preload("res://scripts/game_audio.gd")
 const MAX_PLAYERS := 8
 const POSE_INTERVAL := 0.05
 const PROP_INTERVAL := 0.10
@@ -14,6 +15,7 @@ var world
 var round_system
 var hud
 var voice
+var game_audio
 var players_root: Node3D
 var menu_camera: Camera3D
 var roster: Dictionary = {}
@@ -38,8 +40,11 @@ var _dns_host := ""
 var _dns_port := 0
 var _contact_cooldowns: Dictionary = {}
 var _victim_cooldowns: Dictionary = {}
+var _teleport_grace: Dictionary = {}
+var _closing := false
 
 func _ready() -> void:
+	get_tree().auto_accept_quit = false
 	_bind_inputs()
 	world = Neighborhood.new()
 	world.name = "World"
@@ -53,6 +58,13 @@ func _ready() -> void:
 	round_system.name = "RoundSystem"
 	add_child(round_system)
 	round_system.setup(world, players_root)
+	game_audio = GameAudio.new()
+	game_audio.name = "GameAudio"
+	add_child(game_audio)
+	if round_system.has_signal("audio_cue"):
+		round_system.audio_cue.connect(_play_cue)
+	if round_system.has_signal("teleport_requested"):
+		round_system.teleport_requested.connect(_round_teleport)
 	hud = GameHUD.new()
 	hud.name = "HUD"
 	add_child(hud)
@@ -104,6 +116,31 @@ func _ready() -> void:
 	elif "--qa-hide-client" in arguments:
 		_qa_mode = "hide_client"
 		_join.call_deferred("127.0.0.1",24570)
+	elif "--qa-can-host" in arguments:
+		_qa_mode = "can_host"
+		round_system.hide_start_fraction = .65
+		round_system.can_start_fraction = 0.0
+		round_system.can_grace_seconds = 1.0
+		_host.call_deferred(24571)
+	elif "--qa-can-client" in arguments:
+		_qa_mode = "can_client"
+		_join.call_deferred("127.0.0.1",24571)
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_quit_clean(0)
+
+func _quit_clean(code: int) -> void:
+	if _closing:
+		return
+	_closing = true
+	if is_instance_valid(game_audio):
+		game_audio.set_session_active(false)
+	if is_instance_valid(voice):
+		voice.set_session_active(false)
+	# Let AudioServer release stopped WAV playbacks before engine shutdown.
+	await get_tree().create_timer(.22).timeout
+	get_tree().quit(code)
 
 func _bind_inputs() -> void:
 	var actions := {"move_forward":KEY_W,"move_back":KEY_S,"move_left":KEY_A,"move_right":KEY_D,"sprint":KEY_SHIFT,"jump":KEY_SPACE,"crouch":KEY_CTRL,"throw_prop":KEY_F,"flop":KEY_R,"shove_player":KEY_E,"tag_player":KEY_Q,"voice_ptt":KEY_V}
@@ -117,8 +154,8 @@ func _bind_inputs() -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if not _playing:
 		return
-	if event.is_action_pressed("tag_player") and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and round_system.has_method("request_tag"):
-		round_system.request_tag()
+	if event.is_action_pressed("tag_player") and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and round_system.has_method("request_action"):
+		round_system.request_action()
 		get_viewport().set_input_as_handled()
 		return
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
@@ -136,15 +173,19 @@ func _physics_process(delta: float) -> void:
 		if _connection_elapsed > 14.0:
 			_return_to_menu("Connection timed out. Check the host address, UDP port, firewall, and whether the host is still in the lobby.")
 	if _playing:
+		if is_instance_valid(game_audio):
+			game_audio.set_evening(round_system.progress())
 		var local = players.get(_local_id())
 		if local != null:
-			var seeker_blind: bool = bool(round_system.call("local_seeker_blind")) if round_system.has_method("local_seeker_blind") else false
-			local.controls_enabled = Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and not seeker_blind
+			var movement_locked: bool = _round_locked(_local_id())
+			var captured := Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+			local.controls_enabled = captured and not movement_locked
 			if is_instance_valid(voice):
-				voice.set_input_allowed(local.controls_enabled)
+				voice.set_input_allowed(captured)
 			for id in players:
 				var role: String = str(round_system.call("player_role",id)) if round_system.has_method("player_role") else ""
-				players[id].set_name_tag_visible(role != "hider" or not round_system.hide_active())
+				var can_runner: bool = round_system.can_active() and round_system.can_role(id) == "runner" if round_system.has_method("can_role") else false
+				players[id].set_name_tag_visible((role != "hider" or not round_system.hide_active()) and not can_runner)
 			if _networked:
 				_pose_elapsed += delta
 				if _pose_elapsed >= POSE_INTERVAL:
@@ -153,6 +194,7 @@ func _physics_process(delta: float) -> void:
 		if not _networked or multiplayer.is_server():
 			_update_grabs()
 			_update_contact_cooldowns(delta)
+			_update_teleport_grace(delta)
 			if _networked:
 				_prop_elapsed += delta
 				if _prop_elapsed >= PROP_INTERVAL:
@@ -300,6 +342,8 @@ func _enter_game(info: String) -> void:
 	_connecting = false
 	if is_instance_valid(voice):
 		voice.set_session_active(_networked)
+	if is_instance_valid(game_audio):
+		game_audio.set_session_active(true)
 	hud.set_lobby_info(info)
 	hud.enter_game()
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -325,6 +369,9 @@ func _return_to_menu(message: String) -> void:
 	_cancel_dns()
 	if is_instance_valid(voice):
 		voice.set_session_active(false)
+	if is_instance_valid(game_audio):
+		game_audio.set_session_active(false)
+	_teleport_grace.clear()
 	_contact_cooldowns.clear()
 	_victim_cooldowns.clear()
 	_clear_grabs()
@@ -361,6 +408,7 @@ func _reset_remote_scene() -> void:
 
 func _reset_scene_players() -> void:
 	_clear_grabs()
+	_teleport_grace.clear()
 	_contact_cooldowns.clear()
 	_victim_cooldowns.clear()
 	for id in players:
@@ -406,6 +454,7 @@ func _on_peer_disconnected(id: int) -> void:
 	_release_for_peer(id)
 	_contact_cooldowns.erase(id)
 	_victim_cooldowns.erase(id)
+	_teleport_grace.erase(id)
 	var next_roster := roster.duplicate()
 	next_roster.erase(id)
 	_apply_roster(next_roster)
@@ -442,6 +491,7 @@ func _apply_roster(new_roster: Dictionary) -> void:
 		p.release_requested.connect(_local_release)
 		p.throw_requested.connect(_local_throw)
 		p.player_contact_requested.connect(_local_player_contact)
+		p.audio_cue.connect(_play_cue)
 		players_root.add_child(p)
 		players[id] = p
 
@@ -463,7 +513,7 @@ func _submit_pose(pos: Vector3, yaw: float, pitch: float, vel: Vector3, hands: i
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if round_system.has_method("is_seeker_locked") and bool(round_system.call("is_seeker_locked",id)):
+	if _round_locked(id) or _teleport_grace.has(id):
 		return
 	if not players.has(id) or not pos.is_finite() or not vel.is_finite() or not is_finite(yaw) or not is_finite(pitch) or not is_finite(flop):
 		return
@@ -538,7 +588,7 @@ func _take_grab(id: int, hand: int, path: String) -> void:
 	if hand < 0 or hand > 1 or not players.has(id) or not _props.has(path):
 		return
 	var p = players[id]
-	if p.is_flopping() or (round_system.has_method("is_seeker_locked") and round_system.is_seeker_locked(id)):
+	if p.is_flopping() or _round_locked(id):
 		return
 	var prop: RigidBody3D = _props[path]
 	if p.global_position.distance_to(prop.global_position) > 3.25:
@@ -550,6 +600,7 @@ func _take_grab(id: int, hand: int, path: String) -> void:
 	_held[_grab_key(id,hand)] = {"id":id,"hand":hand,"path":path,"gravity":prop.gravity_scale}
 	prop.gravity_scale = 0.3
 	prop.sleeping = false
+	_play_cue("prop_grab",prop.global_position)
 
 func _release_grab(id: int, hand: int, toss: bool) -> void:
 	var key := _grab_key(id,hand)
@@ -565,6 +616,7 @@ func _release_grab(id: int, hand: int, toss: bool) -> void:
 		var aim: Vector3 = players[id].aim_direction()
 		prop.apply_central_impulse((aim*9.0+Vector3.UP*2.0)*prop.mass)
 		prop.apply_torque_impulse(Vector3(0.4,0.8,0.5)*prop.mass)
+		_play_cue("prop_throw",prop.global_position)
 
 func _release_for_peer(id: int) -> void:
 	_release_grab(id,0,false)
@@ -593,6 +645,42 @@ func _update_grabs() -> void:
 		prop.apply_central_force(force)
 		prop.sleeping = false
 
+func _play_cue(cue: String, position: Vector3) -> void:
+	if is_instance_valid(game_audio):
+		game_audio.play_cue(cue,position)
+
+func _round_locked(peer_id: int) -> bool:
+	if round_system.has_method("is_player_locked"):
+		return bool(round_system.call("is_player_locked",peer_id))
+	return bool(round_system.call("is_seeker_locked",peer_id)) if round_system.has_method("is_seeker_locked") else false
+
+func _update_teleport_grace(delta: float) -> void:
+	for id in _teleport_grace.keys():
+		_teleport_grace[id] = float(_teleport_grace[id])-delta
+		if _teleport_grace[id]<=0.0:
+			_teleport_grace.erase(id)
+
+func _round_teleport(peer_id: int, position: Vector3) -> void:
+	if not players.has(peer_id) or not position.is_finite() or (_networked and not multiplayer.is_server()):
+		return
+	if absf(position.x)>48.0 or absf(position.z)>37.0 or position.y<-.1 or position.y>15.0:
+		return
+	_release_for_peer(peer_id)
+	_teleport_grace[peer_id] = .32
+	_apply_round_teleport(peer_id,position)
+	if _networked:
+		_receive_round_teleport.rpc(peer_id,position)
+
+func _apply_round_teleport(peer_id: int, position: Vector3) -> void:
+	if players.has(peer_id):
+		var player = players[peer_id]
+		player.teleport(position)
+		player.hands = 0
+
+@rpc("authority","call_remote","reliable")
+func _receive_round_teleport(peer_id: int, position: Vector3) -> void:
+	_apply_round_teleport(peer_id,position)
+
 func _local_player_contact(target_id: int, tug: bool) -> void:
 	if _networked and not multiplayer.is_server():
 		_submit_player_contact.rpc_id(1,target_id,tug)
@@ -614,7 +702,7 @@ func _update_contact_cooldowns(delta: float) -> void:
 func _try_player_contact(actor_id: int, requested_id: int, tug: bool) -> bool:
 	if not _playing or not players.has(actor_id) or _contact_cooldowns.has(actor_id):
 		return false
-	if round_system.has_method("is_seeker_locked") and round_system.is_seeker_locked(actor_id):
+	if _round_locked(actor_id):
 		return false
 	var actor = players[actor_id]
 	if actor.is_flopping():
@@ -626,7 +714,7 @@ func _try_player_contact(actor_id: int, requested_id: int, tug: bool) -> bool:
 	for id: int in players:
 		if id == actor_id or (requested_id != 0 and id != requested_id) or _victim_cooldowns.has(id):
 			continue
-		if round_system.has_method("is_seeker_locked") and round_system.is_seeker_locked(id):
+		if _round_locked(id):
 			continue
 		var victim = players[id]
 		if victim.is_flopping():
@@ -664,6 +752,7 @@ func _apply_contact_reaction(target_id: int, impulse: Vector3, duration: float) 
 	if not players.has(target_id):
 		return
 	var victim = players[target_id]
+	_play_cue("shove" if impulse.length()>4.5 else "tug",victim.global_position)
 	if victim.is_local:
 		victim.start_stumble(duration,impulse)
 	else:
@@ -705,7 +794,23 @@ func _qa_tick(delta: float) -> void:
 						_qa_contact_done = _try_player_contact(1,id,false)
 	if _qa_mode == "hide_host" and _playing and round_system.hide_state == "seeking":
 		round_system.request_tag()
-	if _qa_elapsed < (8.0 if _qa_mode in ["host","hide_host"] else 5.0):
+	if _qa_mode == "can_host" and _playing:
+		if round_system.can_state in ["grace","playing"] and not _qa_moved and players.size()>=2:
+			# Day 1's remote guard faces positive Z, so place the QA runner
+			# in front of the guard. No teleport shortcut exists in real input.
+			players[1].teleport(round_system.can_position+Vector3(0,.05,2.7))
+			_qa_moved = true
+		if round_system.can_state=="complete" and players[1].global_position.distance_to(round_system.get_jail_position(0))<.7:
+			_qa_contact_done = true
+	if _qa_mode == "can_client" and _playing:
+		if round_system.local_can_role()=="guard" and players.has(_local_id()):
+			var guard = players[_local_id()]
+			if guard.global_position.distance_to(round_system.can_position+Vector3(0,.05,1.2))<.75:
+				_qa_moved = true
+			if _qa_moved and round_system.can_state=="playing" and _qa_elapsed>2.5 and not _qa_contact_done:
+				round_system.request_action()
+				_qa_contact_done = true
+	if _qa_elapsed < (8.0 if _qa_mode in ["host","hide_host","can_host"] else 5.0):
 		return
 	var required := 1 if _qa_mode == "solo" else 2
 	var ok: bool = _playing and _qa_peak >= required and players.has(_local_id()) and round_system.active
@@ -717,6 +822,10 @@ func _qa_tick(delta: float) -> void:
 		ok = ok and round_system.hide_started and round_system.hide_state == "complete" and int(round_system.get_local_record().get("seek_win",0)) > 0
 	elif _qa_mode == "hide_client":
 		ok = ok and round_system.hide_started and round_system.hide_state == "complete" and round_system.local_role() == "found"
-	print("STREET_LIGHTS_QA mode=",_qa_mode," players=",players.size()," peak=",_qa_peak," local=",_local_id()," props=",_props.size()," pose_seen=",_qa_pose_seen," contact=",_qa_contact_done," hide=",round_system.hide_state," role=",round_system.local_role()," pass=",ok)
+	elif _qa_mode == "can_host":
+		ok = ok and round_system.can_started and round_system.can_state=="complete" and _qa_moved and _qa_contact_done
+	elif _qa_mode == "can_client":
+		ok = ok and _qa_moved and round_system.can_started and round_system.can_state=="complete" and int(round_system.get_local_record().get("can_wins",0))>0
+	print("STREET_LIGHTS_QA mode=",_qa_mode," players=",players.size()," peak=",_qa_peak," local=",_local_id()," props=",_props.size()," pose_seen=",_qa_pose_seen," contact=",_qa_contact_done," hide=",round_system.hide_state," role=",round_system.local_role()," can=",round_system.can_state," can_role=",round_system.local_can_role()," pass=",ok)
 	_qa_mode = ""
-	get_tree().quit(0 if ok else 1)
+	_quit_clean(0 if ok else 1)

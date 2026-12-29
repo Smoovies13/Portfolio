@@ -1,4 +1,5 @@
 extends Node3D
+const CharacterStyle := preload("res://scripts/character_style.gd")
 ## Transient, passive articulated ragdoll. The standing character motor drives
 ## locomotion; on a flop, actual rigid bodies and joints take over the pose.
 ## Limbs intentionally collide with the neighborhood, not each other.
@@ -11,8 +12,9 @@ var _start_basis := Basis.IDENTITY
 var _start_origin := Vector3.ZERO
 var _local_view := false
 var _materials: Array[Material] = []
+var _style: Dictionary = {}
 
-func build(origin: Vector3, basis: Basis, impact: Vector3, local_view: bool, shirt: Material, skin: Material, pants: Material, shoe: Material) -> void:
+func build(origin: Vector3, basis: Basis, impact: Vector3, local_view: bool, shirt: Material, skin: Material, pants: Material, shoe: Material, style: Dictionary = {}) -> void:
 	top_level = true
 	global_transform = Transform3D.IDENTITY
 	_start_origin = origin
@@ -20,20 +22,20 @@ func build(origin: Vector3, basis: Basis, impact: Vector3, local_view: bool, shi
 	_impact = impact.limit_length(12.0)
 	_local_view = local_view
 	_materials = [shirt,skin,pants,shoe]
+	_style = style if not style.is_empty() else CharacterStyle.profile(0)
 	pelvis = _bone("Pelvis",Vector3(0,.57,0),Vector3(0,.77,0),.18,2,.85)
 	var torso := _bone("Torso",Vector3(0,.77,0),Vector3(0,1.22,0),.22,0,1.5)
 	var head := _bone("Head",Vector3(0,1.26,0),Vector3(0,1.62,-.04),.235,1,.45)
 	_link(pelvis,torso,Vector3(0,.75,0),50,40)
 	_link(torso,head,Vector3(0,1.23,0),80,55)
+	# Use the same distinct outfit and head silhouette during the tumble.
+	var torso_details := Node3D.new()
+	torso.add_child(torso_details)
+	CharacterStyle.shirt_details(torso_details,_style,_local_view,-.225)
 	if not _local_view:
-		# A recognizable big nose faces forward along the initial head orientation.
-		var nose := MeshInstance3D.new()
-		var m := SphereMesh.new()
-		m.radius = .07; m.height = .11
-		nose.mesh = m
-		nose.position = Vector3(.0,-.015,-.22)
-		nose.material_override = skin
-		head.add_child(nose)
+		var face := CharacterStyle.head(head,_style)
+		face.mouth.scale.y = 1.9
+		face.root.basis = head.global_basis.inverse()*_start_basis
 	for side in [-1.0,1.0]:
 		var prefix := "Left" if side < 0 else "Right"
 		var shoulder := Vector3(side*.235,1.23,0)
@@ -53,6 +55,8 @@ func build(origin: Vector3, basis: Basis, impact: Vector3, local_view: bool, shi
 		_link(pelvis,upper_leg,hip,70,35)
 		_link(upper_leg,lower_leg,knee,100,25)
 		var foot := _bone(prefix+"Shoe",ankle,Vector3(side*.17,.10,-.19),.10,3,.17)
+		var sneaker := CharacterStyle.shoe(foot,_style,_local_view)
+		sneaker.basis = foot.global_basis.inverse()*_start_basis
 		_link(lower_leg,foot,ankle,55,30)
 	# Kick the trunk into a tumble rather than simply dropping an upright puppet.
 	torso.angular_velocity += _start_basis * Vector3(-4.8, .6, 2.0)
@@ -70,6 +74,9 @@ func _bone(label: String, a: Vector3, b: Vector3, radius: float, material_index:
 	body.linear_damp = .8
 	body.angular_damp = 1.4
 	body.continuous_cd = true
+	if label == "Pelvis":
+		body.contact_monitor = true
+		body.max_contacts_reported = 4
 	var material := PhysicsMaterial.new()
 	material.friction = .75
 	material.bounce = .06
@@ -98,7 +105,7 @@ func _bone(label: String, a: Vector3, b: Vector3, radius: float, material_index:
 	var visual := MeshInstance3D.new()
 	visual.mesh = mesh
 	visual.material_override = _materials[material_index]
-	if _local_view and label == "Head":
+	if label == "Head" or label.ends_with("Shoe"):
 		visual.visible = false
 	if _local_view:
 		visual.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF

@@ -28,6 +28,20 @@ func _run() -> void:
 		quit(1)
 		return
 	_expect(game.round_system.active, "standalone day started")
+	var Style = load("res://scripts/character_style.gd")
+	var names: Dictionary = {}
+	var hair: Dictionary = {}
+	for i in range(8):
+		var style: Dictionary = Style.profile(i)
+		names[str(style.name)] = true
+		hair[str(style.hair_style)] = true
+	_expect(names.size()==8 and hair.size()==8,"all eight original character silhouettes/names are distinct")
+	_expect(player.display_name==str(Style.profile(0).name) and player._shoes.size()==2 and player._hands_meshes.size()==2,"first-person character has deterministic outfit hands and shoes")
+	_expect(game.game_audio._session and game.game_audio.streams.size()>=18,"ambience and original procedural SFX initialized")
+	var effect: AudioStreamWAV = game.game_audio.streams["can_kick"][0]
+	var ambience: AudioStreamWAV = game.game_audio.streams["dusk_loop"][0]
+	_expect(effect.data.size()>2000 and effect.mix_rate==22050 and ambience.loop_mode==AudioStreamWAV.LOOP_FORWARD,"nonempty PCM effect and looping cricket ambience")
+
 	# The headless display cannot capture a hardware pointer. Explicitly enable
 	# control while exercising the motor and synthetic mouse event.
 	game.set_physics_process(false)
@@ -65,6 +79,24 @@ func _run() -> void:
 			bounced = true
 			break
 	_expect(bounced,"landing on trampoline launches player motor")
+	var sprinkler: Vector3 = game.world.get_sprinkler_center()
+	game.world.set_event_active("sprinkler",true)
+	player.teleport(sprinkler+Vector3.UP*.05)
+	await _frames(8)
+	Input.action_press("move_forward")
+	await _frames(8)
+	Input.action_release("move_forward")
+	var wet_speed := Vector2(player.velocity.x,player.velocity.z).length()
+	_expect(game.world.get_surface_traction(sprinkler)<.45 and game.world.get_footstep_surface(sprinkler)=="wet","sprinkler event has wet traction and step surface")
+	game.world.set_event_active("sprinkler",false)
+	player.teleport(sprinkler+Vector3.UP*.05)
+	await _frames(8)
+	Input.action_press("move_forward")
+	await _frames(8)
+	Input.action_release("move_forward")
+	var dry_speed := Vector2(player.velocity.x,player.velocity.z).length()
+	_expect(dry_speed>wet_speed+.65,"wet ground limits real player motor acceleration")
+
 	var test_path: String = game._props.keys()[0]
 	var prop: RigidBody3D = game._props[test_path]
 	player.teleport(prop.global_position + Vector3(0.0, 0.0, 1.5))
@@ -76,10 +108,18 @@ func _run() -> void:
 	_expect(not is_equal_approx(prop.gravity_scale,.3),"release restores prop gravity")
 	await _frames(3)
 	_expect(prop.linear_velocity.length()>1.0,"throw gives rigid body momentum")
+	game._apply_roster({1:0,2:1})
+	await _frames(2)
+	var remote = game.players.get(2)
+	_expect(remote!=null and remote.display_name!=player.display_name and not remote._face.is_empty(),"remote cartoon has a distinct sculpted face and identity")
+	if remote != null:
+		remote.preview_flop(Vector3.ZERO,1.0)
+		_expect(remote.is_flopping() and remote._physical_ragdoll.get_node("Head").has_node("CartoonHead"),"physical remote flop keeps recognisable face and hairstyle")
+	game._apply_roster({1:0})
 	game.set_physics_process(true)
 	game._leave()
 	await _frames(3)
-	_expect(game.players.is_empty() and not game.round_system.active, "leave cleans player objects and round")
+	_expect(game.players.is_empty() and not game.round_system.active and not game.game_audio._session, "leave cleans player objects, audio and round")
 	game._join("http://bad.example",24560)
 	_expect(not game._connecting and not game._playing,"invalid join input rejected")
 	game._join("999.999.1.1",24560)

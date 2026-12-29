@@ -88,9 +88,17 @@ func _process(delta: float) -> void:
 	var hide_active: bool = round_system.hide_active()
 	var role: String = round_system.local_role()
 	var hide_time: int = round_system.hide_seconds_left()
-	_activity_status.visible = hide_active
+	var can_active: bool = round_system.can_active()
+	var can_role: String = round_system.local_can_role()
+	var can_time: int = round_system.can_seconds_left()
+	var event_active: bool = round_system.event_active()
+	_activity_status.visible = hide_active or can_active or event_active
 	if hide_active:
 		_activity_status.text = "HIDE & SEEK   •   %d still hiding" % round_system.hiders_remaining()
+	elif can_active:
+		_activity_status.text = "KICK THE CAN   •   %d in jail  /  %d freed" % [round_system.can_jailed_count(), round_system.can_rescued_total]
+	elif event_active:
+		_activity_status.text = ("%s   •   %ds" % ["SPRINKLER CHAOS" if round_system.event_id == "sprinkler" else "TOY RUSH  ×2", round_system.event_seconds_left()])
 	_activity_status.add_theme_color_override("font_color", GOLD)
 	_blind_overlay.visible = round_system.local_seeker_blind()
 	if _blind_overlay.visible:
@@ -103,6 +111,15 @@ func _process(delta: float) -> void:
 			_hint.text = "You're safe. Cheer for your friends!"
 		else:
 			_hint.text = "Mom's calling! Find your numbered home."
+	elif can_active and can_role == "guard":
+		_target.text = "GUARD THE CAN   •   %ds" % can_time
+		_hint.text = "Get ready! Runners have a short head start." if round_system.can_state == "grace" else "Aim at nearby runners and press Q to send them to jail. Protect the can!"
+	elif can_active and can_role == "runner":
+		_target.text = "KICK THE CAN   •   %ds   ·   %dm away" % [can_time, round_system.can_distance()]
+		_hint.text = "Find cover and plan a rescue!" if round_system.can_state == "grace" else "Avoid the guard. Face the can and press Q up close to free your friends."
+	elif can_active and can_role == "jailed":
+		_target.text = "IN JAIL   •   %ds until release" % round_system.local_jail_seconds()
+		_hint.text = "Friends can kick the can to free you sooner. Cheer them on!"
 	elif hide_active and role == "seeker":
 		_target.text = "YOU'RE IT   •   %ds" % hide_time
 		_hint.text = "Close your eyes while your friends hide." if round_system.hide_state == "hiding" else "Aim at a nearby hider and press Q to tag. No tags through walls."
@@ -121,6 +138,12 @@ func _process(delta: float) -> void:
 			_hint.text = "You were found! Keep rescuing toys while the game continues."
 		elif hide_active and role == "spectator":
 			_hint.text = "You joined mid-game. Keep rescuing toys until Hide & Seek ends."
+		elif can_active and can_role == "spectator":
+			_hint.text = "You joined mid-game. Keep rescuing toys until Kick the Can ends."
+		elif event_active and round_system.event_id == "toy_rush":
+			_hint.text = "TOY RUSH! Bank toys at the clubhouse now for double Street Cred."
+		elif event_active and round_system.event_id == "sprinkler":
+			_hint.text = "SPRINKLER CHAOS! The park sprinkler is making the grass slippery."
 	if finished and _last_finished_day != round_system.day_number:
 		_last_finished_day = round_system.day_number
 		_show_results()
@@ -316,7 +339,7 @@ func _build_game_ui() -> void:
 	_voice_indicator.offset_top = -53
 	_voice_indicator.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_voice_indicator.hide()
-	var controls := _label(_game_ui, "WASD  Move  •  E  Shove  •  Q  Tag  •  R  Flop  •  Esc  Menu", 13, CREAM)
+	var controls := _label(_game_ui, "WASD  Move  •  E  Shove  •  Q  Action  •  R  Flop  •  Esc  Menu", 13, CREAM)
 	controls.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
 	controls.offset_left = 18
 	controls.offset_top = -32
@@ -439,7 +462,7 @@ func _build_menu() -> void:
 	_menu_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_label(content, "CONTROLS", 13, GOLD)
 	var ctrl := _label(content, "WASD Move  ·  Mouse Look  ·  Shift Sprint  ·  Space Jump\nCtrl Crouch  ·  Mouse Grab  ·  F Throw  ·  E Shove
-Q Tag  ·  R Flop  ·  V Talk (if enabled)", 13, MUTED)
+Q Tag / Kick  ·  R Flop  ·  V Talk (if enabled)", 13, MUTED)
 	ctrl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
 func _build_results() -> void:
@@ -449,6 +472,7 @@ func _build_results() -> void:
 	_result_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	var panel := _panel(_result_overlay, Color("#1b2928f7"), 22)
 	panel.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	panel.grow_vertical = Control.GROW_DIRECTION_BOTH
 	panel.offset_left = -305
 	panel.offset_right = 305
 	panel.offset_top = -302
@@ -497,6 +521,8 @@ func _show_results() -> void:
 	]
 	if round_system.hide_started:
 		_result_summary.text += "\nHide & Seek: " + round_system.hide_outcome
+	if round_system.can_started:
+		_result_summary.text += "\nKick the Can: " + round_system.can_outcome + "  ·  %d rescues" % round_system.can_rescued_total
 	for child in _result_rows.get_children():
 		_result_rows.remove_child(child)
 		child.queue_free()
@@ -513,7 +539,11 @@ func _show_results() -> void:
 		row.add_child(details)
 		_label(details, str(entry.get("name", "Neighbor")), 18, CREAM)
 		var award: String = round_system.get_award(entry)
-		if int(entry.get("tags", 0)) > 0:
+		if int(entry.get("can_freed", 0)) > 0:
+			award += "   •   %d freed" % int(entry["can_freed"])
+		elif int(entry.get("can_catches", 0)) > 0:
+			award += "   •   %d jailed" % int(entry["can_catches"])
+		elif int(entry.get("tags", 0)) > 0:
 			award += "   •   %d tagged" % int(entry["tags"])
 		elif int(entry.get("survived", 0)) > 0:
 			award += "   •   Stayed hidden"

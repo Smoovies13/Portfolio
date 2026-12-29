@@ -2,11 +2,13 @@ extends CharacterBody3D
 ## Predictable capsule locomotion and a real jointed passive ragdoll fallback.
 ## Upright limbs use spring animation; the rigid bodies take over temporarily on a flop.
 const PhysicalFlop := preload("res://scripts/physical_flop.gd")
+const CharacterStyle := preload("res://scripts/character_style.gd")
 
 signal grab_requested(hand: int, prop: RigidBody3D)
 signal release_requested(hand: int)
 signal throw_requested(hand: int)
 signal player_contact_requested(target_id: int, tug: bool)
+signal audio_cue(cue: String, position: Vector3)
 
 const WALK := 5.2
 const SPRINT := 8.0
@@ -52,8 +54,14 @@ var _arm_hands := [Vector3.ZERO, Vector3.ZERO]
 var _arm_evel := [Vector3.ZERO, Vector3.ZERO]
 var _arm_hvel := [Vector3.ZERO, Vector3.ZERO]
 var _leg_meshes: Array[MeshInstance3D] = []
-var _shoes: Array[MeshInstance3D] = []
-var _hands_meshes: Array[MeshInstance3D] = []
+var _shoes: Array[Node3D] = []
+var _hands_meshes: Array[Node3D] = []
+var _style: Dictionary = {}
+var _face: Dictionary = {}
+var _expression_time := 0.0
+var _step_clock := 0.0
+var _wet_turn_cooldown := 0.0
+var _rag_ground_impact := false
 var _shirt: StandardMaterial3D
 var _skin: StandardMaterial3D
 var _pants: StandardMaterial3D
@@ -120,6 +128,7 @@ func _unhandled_input(event: InputEvent) -> void:
 
 func _physics_process(delta: float) -> void:
 	_recovery_cooldown = move_toward(_recovery_cooldown,0.0,delta)
+	_wet_turn_cooldown = move_toward(_wet_turn_cooldown,0.0,delta)
 	if is_local:
 		if is_flopping():
 			_tick_physical_flop(delta)
@@ -136,6 +145,7 @@ func _physics_process(delta: float) -> void:
 				_end_physical_flop(false)
 	if not is_flopping():
 		_animate_body(delta)
+		_tick_footsteps(delta)
 
 func is_flopping() -> bool:
 	return is_instance_valid(_physical_ragdoll)
@@ -167,19 +177,31 @@ func _move_local(delta: float) -> void:
 	if desired.length_squared() > 1.0:
 		desired = desired.normalized()
 	visual_flop = lerpf(visual_flop, 0.0, clampf(delta * 11.0, 0.0, 1.0))
-	var acceleration := 27.0 if grounded else 9.0
+	var traction := 1.0
+	if grounded and is_instance_valid(world_map) and world_map.has_method("get_surface_traction"):
+		traction = clampf(float(world_map.call("get_surface_traction",global_position)),.12,1.0)
+	var acceleration := (27.0*traction) if grounded else 9.0
 	velocity.x = move_toward(velocity.x, desired.x * target_speed, acceleration * delta)
 	velocity.z = move_toward(velocity.z, desired.z * target_speed, acceleration * delta)
 	if not grounded:
 		velocity.y -= 15.0 * delta
 	elif controls_enabled and Input.is_action_just_pressed("jump") and not crouched and _stumble <= 0:
 		velocity.y = JUMP
+		audio_cue.emit("jump",global_position)
 	elif velocity.y <= 0.0:
 		velocity.y = -0.35
 	_previous_velocity = velocity
 	move_and_slide()
 	# Strong impacts create a visible flop but never spin or roll the camera.
 	var horizontal_before := Vector2(_previous_velocity.x, _previous_velocity.z).length()
+	# A hard direction change on an activated wet zone can take the feet out.
+	if grounded and traction < .45 and sprinting and horizontal_before > 5.8 and desired.length_squared()>.25 and _wet_turn_cooldown<=0.0:
+		var horizontal := Vector3(_previous_velocity.x,0,_previous_velocity.z)
+		if horizontal.normalized().dot(desired.normalized()) < .2:
+			_wet_turn_cooldown = 3.0
+			start_stumble(1.0,horizontal*.35)
+			audio_cue.emit("slip",global_position)
+
 	var horizontal_after := Vector2(velocity.x, velocity.z).length()
 	if _stumble <= 0.0 and sprinting and horizontal_before > 6.5 and horizontal_after < 2.0:
 		for i in range(get_slide_collision_count()):
@@ -192,11 +214,14 @@ func _move_local(delta: float) -> void:
 			bounce = float(world_map.call("get_bounce_impulse",global_position,_previous_velocity.y))
 		if bounce > 0.0:
 			velocity.y = bounce
+			audio_cue.emit("bounce",global_position)
 			# move_and_slide removes downward velocity on contact; launching off
 			# the surface next frame must not be overwritten by the grounded motor.
 			global_position.y += .065
 		elif _previous_velocity.y < -10.5:
 			start_stumble(1.10, Vector3(velocity.x,0,velocity.z))
+		elif _previous_velocity.y < -3.3:
+			audio_cue.emit("land",global_position)
 	if is_on_floor() and not is_flopping():
 		_last_ground_pos = global_position
 
@@ -228,15 +253,20 @@ func preview_flop(impact: Vector3 = Vector3.ZERO, duration: float = 1.0) -> void
 
 func _begin_physical_flop(impact: Vector3) -> void:
 	_body.hide()
+	_rag_ground_impact = false
+	audio_cue.emit("flop",global_position)
 	_physical_ragdoll = PhysicalFlop.new()
 	_physical_ragdoll.name = "PhysicalFlop"
 	add_child(_physical_ragdoll)
-	_physical_ragdoll.build(global_position,global_basis,impact,is_local,_shirt,_skin,_pants,_shoe_material)
+	_physical_ragdoll.build(global_position,global_basis,impact,is_local,_shirt,_skin,_pants,_shoe_material,_style)
 
 func _tick_physical_flop(delta: float) -> void:
 	_stumble -= delta
 	var anchor: Vector3 = _physical_ragdoll.anchor_position()
 	var anchor_vel: Vector3 = _physical_ragdoll.anchor_velocity()
+	if not _rag_ground_impact and _physical_ragdoll.pelvis.get_contact_count() > 0:
+		_rag_ground_impact = true
+		audio_cue.emit("land",anchor)
 	if not anchor.is_finite() or global_position.distance_to(anchor)>7.0:
 		_stumble = 0.0
 	else:
@@ -251,7 +281,7 @@ func _recover_position(anchor: Vector3) -> Vector3:
 	if not anchor.is_finite():
 		return _rag_safe_position
 	var state := get_world_3d().direct_space_state
-	var offsets := [Vector3.ZERO,Vector3(.65,0,0),Vector3(-.65,0,0),Vector3(0,0,.65),Vector3(0,0,-.65)]
+	var offsets := [Vector3.ZERO,Vector3(.65,0,0),Vector3(-.65,0,0),Vector3(0,0,.65),Vector3(0,0,-.65),Vector3(.65,0,.65),Vector3(-.65,0,.65),Vector3(.65,0,-.65),Vector3(-.65,0,-.65),Vector3(1.2,0,0),Vector3(-1.2,0,0)]
 	for offset: Vector3 in offsets:
 		var point := anchor+offset
 		var ray := PhysicsRayQueryParameters3D.create(point+Vector3.UP*.65,point-Vector3.UP*2.4,1,[get_rid()])
@@ -397,66 +427,91 @@ func _build_avatar() -> void:
 	_body = Node3D.new()
 	_body.name = "RubberBody"
 	add_child(_body)
-	var shirts := [Color("#ef7659"), Color("#3a9aab"), Color("#e4bc4d"), Color("#9f77be"), Color("#76a65d"), Color("#ee94ac"), Color("#526b9f"), Color("#d98d47")]
-	var skin := [Color("#e5ad7e"), Color("#98623d"), Color("#f1c49a"), Color("#bb7e54")]
-	_shirt = _mat(shirts[posmod(slot,shirts.size())])
-	_skin = _mat(skin[posmod(slot,skin.size())])
-	_pants = _mat(Color("#41526a"))
-	_shoe_material = _mat(Color("#ede2c7"))
+	_style = CharacterStyle.profile(slot)
+	_shirt = CharacterStyle.mat(_style.shirt)
+	_skin = CharacterStyle.mat(_style.skin)
+	_pants = CharacterStyle.mat(_style.pants)
+	_shoe_material = CharacterStyle.mat(_style.shoe)
+	display_name = str(_style.name)
 	var torso := CapsuleMesh.new()
-	torso.radius = .25
-	torso.height = .63
-	torso.radial_segments = 12
-	torso.rings = 5
-	var torso_mesh := _mesh(torso, _shirt, Vector3(0.0, 1.02, 0.03), _body)
-	torso_mesh.scale.z = .65
-	_sphere(Vector3(.40,.27,.28), _pants, Vector3(0.0,.71,.02),_body)
+	torso.radius = .26
+	torso.height = .65
+	torso.radial_segments = 14
+	torso.rings = 7
+	var torso_mesh := _mesh(torso,_shirt,Vector3(0,1.02,.03),_body)
+	torso_mesh.scale.z = .78
+	var shirt_detail := Node3D.new()
+	shirt_detail.name = "OutfitDetails"
+	shirt_detail.position = Vector3(0,1.02,.03)
+	_body.add_child(shirt_detail)
+	CharacterStyle.shirt_details(shirt_detail,_style,is_local)
+	_sphere(Vector3(.43,.28,.30),_pants,Vector3(0,.71,.02),_body)
 	if not is_local:
-		var face := Node3D.new()
-		face.position = Vector3(0.0,1.59,-.035)
-		_body.add_child(face)
-		_sphere(Vector3(.54,.59,.49),_skin,Vector3.ZERO,face)
-		_sphere(Vector3(.15,.095,.13),_skin,Vector3(0.0,-.02,-.27),face)
-		var white := _mat(Color("#fcf4e8"))
-		var dark := _mat(Color("#322d29"))
-		for side in [-1.0,1.0]:
-			_sphere(Vector3(.13,.17,.08),white,Vector3(side*.112,.055,-.219),face)
-			_sphere(Vector3(.051,.081,.04),dark,Vector3(side*.113,.05,-.264),face)
-			_sphere(Vector3(.12,.15,.10),_skin,Vector3(side*.275,-.04,0.01),face)
-		_sphere(Vector3(.17,.047,.032), dark, Vector3(0.0,-.128,-.218),face)
-		var cap := _mat(shirts[posmod(slot + 3,shirts.size())].darkened(.12))
-		_sphere(Vector3(.57,.23,.50),cap,Vector3(0.0,.245,.015),face)
-		var brim := BoxMesh.new()
-		brim.size = Vector3(.36,.045,.34)
-		_mesh(brim,cap,Vector3(0.0,.19,.23),face)
+		_face = CharacterStyle.head(_body,_style,Vector3(0,1.62,-.035))
 		var tag := Label3D.new()
 		_name_tag = tag
 		tag.text = display_name
-		tag.position.y = 2.12
+		tag.position.y = 2.16
 		tag.font_size = 38
 		tag.outline_size = 9
 		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 		tag.no_depth_test = false
 		tag.pixel_size = 0.0045
 		add_child(tag)
+	var accent := CharacterStyle.mat(_style.accent)
 	for hand in range(2):
-		_arm_meshes.append(_limb(_shirt, .105))
-		_arm_meshes.append(_limb(_skin, .073))
-		_hands_meshes.append(_sphere(Vector3(.15,.20,.14),_skin,Vector3.ZERO,_body))
-		var side := -1.0 if hand == 0 else 1.0
+		var sleeve := _limb(_shirt,.108)
+		_arm_meshes.append(sleeve)
+		# This band is parented to the scalable limb segment and follows it.
+		var cuff_mesh := CylinderMesh.new()
+		cuff_mesh.height = .12
+		cuff_mesh.top_radius = .112
+		cuff_mesh.bottom_radius = .112
+		cuff_mesh.radial_segments = 10
+		_mesh(cuff_mesh,accent,Vector3(0,.42,0),sleeve)
+		_arm_meshes.append(_limb(_skin,.075))
+		var side := -1.0 if hand==0 else 1.0
+		_hands_meshes.append(CharacterStyle.hand(_body,_style,side,is_local))
 		_arm_elbows[hand] = Vector3(side*.32,.94,-.04)
 		_arm_hands[hand] = Vector3(side*.34,.69,-.14)
 	for i in range(2):
-		_leg_meshes.append(_limb(_pants,.12))
-		_leg_meshes.append(_limb(_pants,.092))
-		_shoes.append(_sphere(Vector3(.21,.17,.39),_shoe_material,Vector3.ZERO,_body))
+		_leg_meshes.append(_limb(_pants,.124))
+		_leg_meshes.append(_limb(_skin if bool(_style.shorts) else _pants,.093))
+		_shoes.append(CharacterStyle.shoe(_body,_style,is_local))
 	_animate_body(.016)
+
+func _tick_footsteps(delta: float) -> void:
+	var speed := Vector2(velocity.x,velocity.z).length()
+	var grounded := is_on_floor() if is_local else absf(velocity.y)<1.1
+	if speed < 1.45 or not grounded:
+		_step_clock = minf(_step_clock,.14)
+		return
+	_step_clock += delta
+	var interval := clampf(.58-speed*.038,.24,.52)
+	if crouched_pose:
+		interval += .14
+	if _step_clock < interval:
+		return
+	_step_clock = 0.0
+	var surface := "asphalt" if absf(global_position.z)<5.5 else "grass"
+	if is_instance_valid(world_map) and world_map.has_method("get_footstep_surface"):
+		surface = str(world_map.call("get_footstep_surface",global_position))
+	audio_cue.emit("step_"+surface,global_position)
 
 func _animate_body(delta: float) -> void:
 	var speed := Vector2(velocity.x,velocity.z).length()
 	var drive := clampf(speed / 6.0,0.0,1.25)
 	_phase += delta * (2.5 + drive*9.0)
 	var flop := visual_flop
+	_expression_time += delta
+	if not _face.is_empty():
+		var blink := fposmod(_expression_time+float(slot)*.37,3.7+float(slot%3)*.4)
+		var squeeze := .11 if blink>.0 and blink<.105 else 1.0
+		for eye in _face.eyes:
+			eye.scale.y = lerpf(eye.scale.y,squeeze,clampf(delta*31.0,0.0,1.0))
+		_face.mouth.scale.y = lerpf(_face.mouth.scale.y,.85+drive*.80+(.35 if hands else 0.0),clampf(delta*10.0,0.0,1.0))
+		_face.root.rotation.z = sin(_phase*.68)*.027*drive
+		_face.root.rotation.x = clampf(network_pitch*.19,-.22,.22)
 	_body.rotation.z = sin(_phase*.52 + _flail_seed)*.035*drive + sin(_phase*1.45)*.30*flop
 	_body.rotation.x = .08*drive + cos(_phase)*.20*flop
 	_body.position.y = -0.12*flop + sin(_phase*2.0)*.025*drive - (.36 if crouched_pose else 0.0)
@@ -473,8 +528,10 @@ func _animate_body(delta: float) -> void:
 			elbow_target = Vector3(side*.38,1.10,-.04) + look_dir*.36
 			hand_target = Vector3(side*.31,1.30,0.0) + look_dir*.82
 		elif is_local:
-			hand_target.z -= .12
-			elbow_target.z -= .04
+			hand_target.z -= .25
+			hand_target.y += .20
+			elbow_target.z -= .12
+			elbow_target.y += .06
 		elbow_target += Vector3(side*.20*sin(_phase*2.2),.10*cos(_phase*1.9),.15*sin(_phase*1.5))*flop
 		hand_target += Vector3(.29*sin(_phase*2.6+side),.38*cos(_phase*1.6+side),.35*sin(_phase*2.1))*flop
 		# Damped springs make the rubber arms follow late without destabilizing the motor.

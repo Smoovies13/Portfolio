@@ -1,10 +1,10 @@
-; Street Lights — Sprint 02, original first-person party sandbox
+; Street Lights — Sprint 03, original first-person party sandbox
 config_version=5
 
 [application]
 config/name="Street Lights"
 config/description="One more game before Mom calls."
-config/version="0.2.0"
+config/version="0.3.0"
 run/main_scene="res://scenes/main.tscn"
 config/features=PackedStringArray("4.8", "GL Compatibility")
 config/icon="res://icon.svg"
