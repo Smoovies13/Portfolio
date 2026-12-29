@@ -12,6 +12,12 @@ const MAX_CARRY := 3
 const PICKUP_RADIUS := 1.25
 const STASH_RADIUS := 3.3
 const SNAPSHOT_INTERVAL := 0.25
+const TAG_RANGE := 2.85
+const TAG_COOLDOWN := 0.7
+const TAG_DOT := 0.42
+@export_range(0.0, 0.65, 0.01) var hide_start_fraction: float = 0.12
+@export_range(3.0, 30.0, 1.0) var hide_grace_seconds: float = 12.0
+@export_range(8.0, 120.0, 1.0) var seek_seconds: float = 50.0
 const TOY_COLORS := [
 	Color("#e9514f"), Color("#eebc45"), Color("#77a955"),
 	Color("#55a9cd"), Color("#a184d1"), Color("#ef9271")
@@ -39,6 +45,15 @@ var _visual_time := 0.0
 var _last_applied_day := 0
 var _revision := 0
 var _last_revision := -1
+# One real multiplayer hide-and-seek activity per day. Late arrivals can keep
+# rescuing toys without changing an active game's player/role assignments.
+var hide_state: String = "waiting"
+var hide_seeker: int = 0
+var hide_end_elapsed: float = 0.0
+var hide_outcome: String = ""
+var hide_started: bool = false
+var hide_participants: Array[int] = []
+var _next_tag_at: float = 0.0
 
 func setup(new_world: Node3D, new_players: Node3D) -> void:
 	world = new_world
@@ -71,6 +86,7 @@ func start_day() -> void:
 	curfew_on = false
 	elapsed = 0.0
 	banked_total = 0
+	_reset_hide()
 	records.clear()
 	token_active.clear()
 	for _point in toy_positions:
@@ -88,6 +104,7 @@ func reset_day() -> void:
 	curfew_on = false
 	elapsed = 0.0
 	banked_total = 0
+	_reset_hide()
 	records.clear()
 	token_active.clear()
 	_clock_since_snapshot = 0.0
@@ -114,9 +131,12 @@ func _process(delta: float) -> void:
 		_update_roster()
 		var next_curfew := elapsed >= duration_seconds * CURFEW_PROGRESS
 		if next_curfew and not curfew_on:
+			if hide_active():
+				_end_hide(false, "Street lights interrupted the game.")
 			curfew_on = true
 			feedback.emit("THE STREET LIGHTS ARE ON! Race home!")
 			_broadcast_state(true)
+		_update_hide()
 		_update_players()
 		if elapsed >= duration_seconds or (curfew_on and _all_home()):
 			_finish_day()
@@ -145,7 +165,9 @@ func _update_roster() -> void:
 			records[id] = {
 				"name": str(node.get("display_name")),
 				"slot": int(node.get("slot")),
-				"carried": 0, "carried_ids": [], "picked": 0, "banked": 0, "home": false
+				"carried": 0, "carried_ids": [], "picked": 0, "banked": 0, "home": false,
+				"hide_role": "spectator" if hide_started else "waiting",
+				"tags": 0, "survived": 0, "seek_win": 0
 			}
 		else:
 			records[id]["name"] = str(node.get("display_name"))
@@ -179,6 +201,8 @@ func _update_players() -> void:
 				record["home"] = true
 				if id == local_id():
 					feedback.emit("Made it home! Mom's favorite.")
+			continue
+		if hide_active() and (player_role(id) == "seeker" or player_role(id) == "hider"):
 			continue
 		if int(record["carried"]) < MAX_CARRY:
 			for i in range(toy_positions.size()):
@@ -273,7 +297,7 @@ func remaining_text() -> String:
 	return "%d:%02d" % [seconds / 60, seconds % 60]
 
 func score_of(record: Dictionary) -> int:
-	return int(record.get("banked", 0)) * 100 + (200 if bool(record.get("home", false)) else 0)
+	return int(record.get("banked", 0)) * 100 + (200 if bool(record.get("home", false)) else 0) + int(record.get("tags", 0)) * 150 + int(record.get("survived", 0)) * 200 + int(record.get("seek_win", 0)) * 150
 
 func sorted_results() -> Array:
 	var entries: Array = []
@@ -292,6 +316,12 @@ func sorted_results() -> Array:
 func get_award(record: Dictionary) -> String:
 	if not bool(record.get("home", false)):
 		return "Grounded Until Christmas"
+	if int(record.get("seek_win", 0)) > 0:
+		return "Nobody's Safe"
+	if int(record.get("survived", 0)) > 0:
+		return "Neighborhood Ghost"
+	if int(record.get("tags", 0)) > 0:
+		return "Playground Detective"
 	if int(record.get("banked", 0)) >= maxi(3, team_target):
 		return "Neighborhood Hero"
 	if int(record.get("carried", 0)) == MAX_CARRY:
@@ -308,6 +338,9 @@ func _snapshot() -> Dictionary:
 		"revision": _revision,
 		"active": active, "finished": finished, "curfew": curfew_on,
 		"day": day_number, "elapsed": elapsed, "duration": duration_seconds,
+		"hide_state": hide_state, "hide_seeker": hide_seeker, "hide_end_elapsed": hide_end_elapsed,
+		"hide_started": hide_started, "hide_outcome": hide_outcome,
+		"hide_participants": hide_participants.duplicate(), "next_tag_at": _next_tag_at,
 		"banked": banked_total, "tokens": token_active.duplicate(),
 		"records": records.duplicate(true), "target": team_target
 	}
@@ -339,6 +372,7 @@ func _apply_snapshot(state: Dictionary) -> void:
 	_last_revision = incoming_revision
 	var was_finished := finished
 	var was_curfew := curfew_on
+	var old_hide_state := hide_state
 	var prior: Dictionary = get_local_record().duplicate()
 	_last_applied_day = incoming_day
 	day_number = incoming_day
@@ -349,6 +383,15 @@ func _apply_snapshot(state: Dictionary) -> void:
 	duration_seconds = float(state["duration"])
 	banked_total = int(state["banked"])
 	team_target = int(state["target"])
+	hide_state = str(state.get("hide_state", "waiting"))
+	hide_seeker = int(state.get("hide_seeker", 0))
+	hide_end_elapsed = float(state.get("hide_end_elapsed", 0))
+	hide_started = bool(state.get("hide_started", false))
+	hide_outcome = str(state.get("hide_outcome", ""))
+	hide_participants.clear()
+	for id in state.get("hide_participants", []):
+		hide_participants.append(int(id))
+	_next_tag_at = float(state.get("next_tag_at", 0))
 	records = state["records"]
 	token_active = state["tokens"]
 	_refresh_visuals()
@@ -356,6 +399,16 @@ func _apply_snapshot(state: Dictionary) -> void:
 	var current := get_local_record()
 	if not was_curfew and curfew_on:
 		feedback.emit("THE STREET LIGHTS ARE ON! Race home!")
+	elif old_hide_state != hide_state and hide_state == "hiding":
+		feedback.emit("Hide and Seek! " + ("You're IT. Close your eyes." if local_role() == "seeker" else "Find a hiding spot!" if local_role() == "hider" else "Keep rescuing toys."))
+	elif old_hide_state != hide_state and hide_state == "seeking":
+		feedback.emit("Ready or not, here we come!")
+	elif old_hide_state != hide_state and hide_state == "complete":
+		feedback.emit(hide_outcome)
+	elif str(prior.get("hide_role", "")) == "hider" and local_role() == "found":
+		feedback.emit("You've been found! Back to rescuing toys.")
+	elif int(current.get("tags", 0)) > int(prior.get("tags", 0)):
+		feedback.emit("You found someone! +150 Street Cred")
 	elif int(current.get("banked", 0)) > int(prior.get("banked", 0)):
 		feedback.emit("Toys saved! +%d Street Cred" % [(int(current["banked"]) - int(prior.get("banked", 0))) * 100])
 	elif int(current.get("carried", 0)) > int(prior.get("carried", 0)):
@@ -371,9 +424,10 @@ func _update_lighting() -> void:
 
 func _refresh_visuals() -> void:
 	for i in range(_token_nodes.size()):
-		_token_nodes[i].visible = active and not curfew_on and i < token_active.size() and bool(token_active[i])
+		var hide_focus := hide_active() and (local_role() == "seeker" or local_role() == "hider")
+		_token_nodes[i].visible = active and not curfew_on and not hide_focus and i < token_active.size() and bool(token_active[i])
 	if is_instance_valid(_stash_visual):
-		_stash_visual.visible = active and not curfew_on
+		_stash_visual.visible = active and not curfew_on and not (hide_active() and (local_role() == "seeker" or local_role() == "hider"))
 	if is_instance_valid(_home_visual):
 		var local := get_local_record()
 		_home_visual.visible = active and curfew_on and not local.is_empty() and not bool(local.get("home", false))
@@ -495,3 +549,209 @@ func _make_home_marker() -> void:
 	_home_visual.modulate = Color("#a1ffb9")
 	_home_visual.outline_size = 10
 	add_child(_home_visual)
+
+
+# ---- Hide & Seek ------------------------------------------------------------
+func _reset_hide() -> void:
+	hide_state = "waiting"
+	hide_started = false
+	hide_seeker = 0
+	hide_end_elapsed = 0.0
+	hide_outcome = ""
+	hide_participants.clear()
+	_next_tag_at = 0.0
+
+func hide_active() -> bool:
+	return active and not curfew_on and hide_state in ["hiding", "seeking"]
+
+func player_role(peer_id: int) -> String:
+	return str(get_record(peer_id).get("hide_role", "waiting"))
+
+func local_role() -> String:
+	return player_role(local_id())
+
+func is_seeker_locked(peer_id: int) -> bool:
+	return hide_active() and hide_state == "hiding" and peer_id == hide_seeker
+
+func local_seeker_blind() -> bool:
+	return is_seeker_locked(local_id())
+
+func hide_seconds_left() -> int:
+	return maxi(0, int(ceil(hide_end_elapsed - elapsed)))
+
+func hiders_remaining() -> int:
+	var count := 0
+	for id in hide_participants:
+		if records.has(id) and player_role(id) == "hider":
+			count += 1
+	return count
+
+func _update_hide() -> void:
+	if not is_host() or curfew_on:
+		return
+	if not hide_started:
+		var available := duration_seconds * CURFEW_PROGRESS - elapsed
+		if records.size() >= 2 and elapsed >= duration_seconds * hide_start_fraction and available >= hide_grace_seconds + 8.0:
+			_start_hide()
+		return
+	if not hide_active():
+		return
+	if not records.has(hide_seeker):
+		_end_hide(false, "The seeker left. Back to toys!")
+		return
+	var present_other := 0
+	for id in hide_participants:
+		if id != hide_seeker and records.has(id):
+			present_other += 1
+	if present_other == 0:
+		_end_hide(false, "The hiders left. Back to toys!")
+		return
+	if hide_state == "hiding" and elapsed >= hide_end_elapsed:
+		hide_state = "seeking"
+		hide_end_elapsed = minf(elapsed + seek_seconds, duration_seconds * CURFEW_PROGRESS)
+		_next_tag_at = elapsed
+		feedback.emit("Ready or not, here we come!")
+		_broadcast_state(true)
+	elif hide_state == "seeking":
+		if hiders_remaining() == 0:
+			_end_hide(false, "Everyone was found or left the game.", _all_hiders_found())
+		elif elapsed >= hide_end_elapsed:
+			_end_hide(true, "Time's up! The hidden kids win.")
+
+func _start_hide() -> void:
+	if not is_host() or hide_started or records.size() < 2:
+		return
+	hide_started = true
+	hide_state = "hiding"
+	hide_participants.clear()
+	var ids: Array = records.keys()
+	# Stable slot order + rotating day gives each kid a chance at being IT.
+	ids.sort_custom(func(a, b): return int(records[a].get("slot", 0)) < int(records[b].get("slot", 0)))
+	for id in ids:
+		hide_participants.append(int(id))
+	hide_seeker = hide_participants[posmod(day_number - 1, hide_participants.size())]
+	hide_end_elapsed = elapsed + hide_grace_seconds
+	_next_tag_at = hide_end_elapsed
+	for id in hide_participants:
+		records[id]["hide_role"] = "seeker" if id == hide_seeker else "hider"
+	_refresh_visuals()
+	feedback.emit("Hide and Seek! " + ("You're IT. Close your eyes." if local_role() == "seeker" else "Find a hiding spot!"))
+	_broadcast_state(true)
+
+func _all_hiders_found() -> bool:
+	for id in hide_participants:
+		if id != hide_seeker and (not records.has(id) or player_role(id) != "found"):
+			return false
+	return hide_participants.size() >= 2
+
+func _end_hide(award_survivors: bool, message: String, seeker_win := false) -> void:
+	if not is_host():
+		return
+	if award_survivors:
+		for id in hide_participants:
+			if records.has(id) and player_role(id) == "hider":
+				records[id]["survived"] = int(records[id].get("survived", 0)) + 1
+	if seeker_win and records.has(hide_seeker):
+		records[hide_seeker]["seek_win"] = int(records[hide_seeker].get("seek_win", 0)) + 1
+	hide_state = "complete"
+	hide_outcome = message
+	hide_end_elapsed = elapsed
+	_refresh_visuals()
+	feedback.emit(message)
+	_broadcast_state(true)
+
+func request_tag() -> void:
+	if not hide_active() or hide_state != "seeking" or local_role() != "seeker":
+		return
+	if is_host():
+		_try_tag(local_id())
+	else:
+		_submit_tag.rpc_id(1)
+
+@rpc("any_peer", "call_remote", "reliable")
+func _submit_tag() -> void:
+	if is_host():
+		_try_tag(multiplayer.get_remote_sender_id())
+
+func _try_tag(peer_id: int) -> bool:
+	# Client supplies no target or range. Only host role, clock, position,
+	# facing and physics-space occlusion are used.
+	if not is_host() or not hide_active() or hide_state != "seeking" or peer_id != hide_seeker:
+		return false
+	if elapsed < _next_tag_at:
+		return false
+	var seeker := _player_node(peer_id)
+	if not is_instance_valid(seeker):
+		return false
+	_next_tag_at = elapsed + TAG_COOLDOWN
+	var best_id := 0
+	var best_dist := TAG_RANGE + 0.01
+	for id in hide_participants:
+		if id == peer_id or not records.has(id) or player_role(id) != "hider":
+			continue
+		var target := _player_node(id)
+		if not is_instance_valid(target):
+			continue
+		var distance := seeker.global_position.distance_to(target.global_position)
+		if distance <= TAG_RANGE and distance < best_dist and _can_tag(seeker, target):
+			best_id = id
+			best_dist = distance
+	if best_id == 0:
+		_tag_feedback(peer_id, "Aim at a nearby hider. No tags through walls!")
+		return false
+	records[best_id]["hide_role"] = "found"
+	records[peer_id]["tags"] = int(records[peer_id].get("tags", 0)) + 1
+	_tag_feedback(peer_id, "You found %s! +150 Street Cred" % records[best_id]["name"])
+	_tag_feedback(best_id, "You've been found! Back to rescuing toys.")
+	if hiders_remaining() == 0:
+		var all_found := _all_hiders_found()
+		_end_hide(false, "Everyone was found!" if all_found else "No more hiders. Back to toys!", all_found)
+	else:
+		_broadcast_state(true)
+	return true
+
+func _player_node(peer_id: int) -> Node3D:
+	if is_instance_valid(players_root):
+		return players_root.get_node_or_null(str(peer_id)) as Node3D
+	return null
+
+func _can_tag(seeker: Node3D, target: Node3D) -> bool:
+	if not seeker.is_inside_tree() or not target.is_inside_tree():
+		return false
+	var origin: Vector3 = seeker.global_position + Vector3(0, 1.35, 0)
+	var look: Node3D = seeker.get_node_or_null("Look") as Node3D
+	if is_instance_valid(look):
+		origin = look.global_position
+	var facing: Vector3 = -seeker.global_basis.z.normalized()
+	if seeker.has_method("aim_direction"):
+		facing = seeker.call("aim_direction")
+	var exclusions: Array[RID] = []
+	if seeker is CollisionObject3D:
+		exclusions.append(seeker.get_rid())
+	var space := seeker.get_world_3d().direct_space_state
+	# Two body-height samples allow a visible crouching hider to be tagged,
+	# but fences, sheds, props and any intervening player still block the ray.
+	for height in [0.62, 1.12]:
+		var target_point: Vector3 = target.global_position + Vector3(0, height, 0)
+		var offset: Vector3 = target_point - origin
+		if offset.length() > TAG_RANGE or offset.length_squared() < 0.001:
+			continue
+		if facing.dot(offset.normalized()) < TAG_DOT:
+			continue
+		var query := PhysicsRayQueryParameters3D.create(origin, target_point, 3, exclusions)
+		query.collide_with_areas = false
+		query.hit_from_inside = true
+		var hit := space.intersect_ray(query)
+		if hit.is_empty() or hit.get("collider") == target:
+			return true
+	return false
+
+func _tag_feedback(peer_id: int, message: String) -> void:
+	if peer_id == local_id():
+		feedback.emit(message)
+	elif multiplayer.multiplayer_peer != null and multiplayer.get_peers().has(peer_id):
+		_receive_tag_feedback.rpc_id(peer_id, message)
+
+@rpc("authority", "call_remote", "reliable")
+func _receive_tag_feedback(message: String) -> void:
+	feedback.emit(message)

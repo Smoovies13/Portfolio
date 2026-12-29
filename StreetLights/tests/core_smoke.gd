@@ -44,10 +44,27 @@ func _run() -> void:
 	player._unhandled_input(motion)
 	_expect(absf(player.rotation.y-initial_yaw)>.07,"mouse look moves camera heading")
 	var initial_flops: int = player.ragdoll_count
-	player.start_stumble(.8)
+	player.start_stumble(.8,Vector3(3.0,0.6,0.0))
 	_expect(player.ragdoll_count == initial_flops+1,"flop increments counter")
-	await _frames(55)
-	_expect(player.visual_flop < .65,"stumble naturally recovers")
+	_expect(player.is_flopping(),"physical flop takes over standing motor")
+	var rig = player._physical_ragdoll
+	_expect(rig.bodies.size() == 15 and rig.joints.size() == 14,"fifteen articulated rigid bodies and fourteen physical joints")
+	_expect(not rig.pelvis.freeze and rig.pelvis.collision_mask == 1,"ragdoll physically collides with neighborhood")
+	var hips_before: Vector3 = rig.anchor_position()
+	await _frames(18)
+	_expect(rig.anchor_position().distance_to(hips_before)>.05,"ragdoll pelvis moves under applied physical impulse")
+	_expect(absf(player._look.rotation.z)<.001 and absf(player.rotation.z)<.001,"camera stays unrolled during tumble")
+	await _frames(37)
+	_expect(not player.is_flopping() and player.visual_flop < .65 and player.collision_mask == 1,"flop naturally recovers motor collision and camera")
+	# Landing on the deck must drive the motor itself, not just a math helper.
+	player.teleport(Vector3(4.3,2.0,-12.5))
+	var bounced := false
+	for _step in range(90):
+		await physics_frame
+		if player.velocity.y > 8.0:
+			bounced = true
+			break
+	_expect(bounced,"landing on trampoline launches player motor")
 	var test_path: String = game._props.keys()[0]
 	var prop: RigidBody3D = game._props[test_path]
 	player.teleport(prop.global_position + Vector3(0.0, 0.0, 1.5))
@@ -65,6 +82,14 @@ func _run() -> void:
 	_expect(game.players.is_empty() and not game.round_system.active, "leave cleans player objects and round")
 	game._join("http://bad.example",24560)
 	_expect(not game._connecting and not game._playing,"invalid join input rejected")
+	game._join("999.999.1.1",24560)
+	_expect(not game._connecting,"malformed numeric IP rejected without lookup")
+	game._join("127.0.0.1:65536",24560)
+	_expect(not game._connecting,"invalid port in pasted address rejected")
+	game._join("localhost",24579)
+	_expect(game._connecting,"asynchronous DNS starts without blocking")
+	game._leave()
+	_expect(game._dns_id == -1 and not game._connecting,"leave cancels pending DNS")
 	game._solo()
 	await _frames(6)
 	_expect(game.players.has(1) and game.round_system.active,"new solo session starts after leaving")

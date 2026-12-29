@@ -43,6 +43,20 @@ var _result_rows: VBoxContainer
 var _next_day: Button
 var _feedback_time := 0.0
 var _last_finished_day := -1
+var _blind_overlay: ColorRect
+var _blind_counter: Label
+var _activity_status: Label
+var _host_copy: Button
+var _host_info: String = ""
+var _host_port: int = 0
+var _voice: Node
+var _voice_panel: VBoxContainer
+var _voice_toggle: CheckButton
+var _voice_status: Label
+var _voice_indicator: Label
+var _mute_panel: ScrollContainer
+var _mute_list: VBoxContainer
+var _voice_peer_signature: String = ""
 
 func setup(round_node: Node) -> void:
 	round_system = round_node
@@ -54,6 +68,7 @@ func setup(round_node: Node) -> void:
 func _process(delta: float) -> void:
 	if not is_instance_valid(round_system) or not playing:
 		return
+	_refresh_voice_ui()
 	if _feedback_time > 0.0:
 		_feedback_time -= delta
 		_feedback.visible = _feedback_time > 0.0
@@ -70,6 +85,16 @@ func _process(delta: float) -> void:
 	_team.text = "%d / %d  TOYS SAVED" % [total, goal]
 	_team.add_theme_color_override("font_color", TEAL if total >= goal and goal > 0 else CREAM)
 	_personal.text = "%d carried  ·  %d Street Cred" % [record.get("carried", 0), round_system.score_of(record)]
+	var hide_active: bool = round_system.hide_active()
+	var role: String = round_system.local_role()
+	var hide_time: int = round_system.hide_seconds_left()
+	_activity_status.visible = hide_active
+	if hide_active:
+		_activity_status.text = "HIDE & SEEK   •   %d still hiding" % round_system.hiders_remaining()
+	_activity_status.add_theme_color_override("font_color", GOLD)
+	_blind_overlay.visible = round_system.local_seeker_blind()
+	if _blind_overlay.visible:
+		_blind_counter.text = str(hide_time)
 	var distance: int = round_system.get_local_distance()
 	var home_number := int(record.get("slot", 0)) + 1
 	if curfew:
@@ -78,6 +103,12 @@ func _process(delta: float) -> void:
 			_hint.text = "You're safe. Cheer for your friends!"
 		else:
 			_hint.text = "Mom's calling! Find your numbered home."
+	elif hide_active and role == "seeker":
+		_target.text = "YOU'RE IT   •   %ds" % hide_time
+		_hint.text = "Close your eyes while your friends hide." if round_system.hide_state == "hiding" else "Aim at a nearby hider and press Q to tag. No tags through walls."
+	elif hide_active and role == "hider":
+		_target.text = ("GO HIDE" if round_system.hide_state == "hiding" else "STAY HIDDEN") + "   •   %ds" % hide_time
+		_hint.text = "Find cover! You can move, crouch and hide until time runs out."
 	else:
 		_target.text = "CLUBHOUSE   •   %dm" % distance
 		if int(record.get("carried", 0)) >= 3:
@@ -86,6 +117,10 @@ func _process(delta: float) -> void:
 			_hint.text = "Return toys to the clubhouse, or fill your pockets."
 		else:
 			_hint.text = "Run near lost toys to pick them up. Save them at the clubhouse!"
+		if hide_active and role == "found":
+			_hint.text = "You were found! Keep rescuing toys while the game continues."
+		elif hide_active and role == "spectator":
+			_hint.text = "You joined mid-game. Keep rescuing toys until Hide & Seek ends."
 	if finished and _last_finished_day != round_system.day_number:
 		_last_finished_day = round_system.day_number
 		_show_results()
@@ -104,6 +139,8 @@ func show_menu() -> void:
 	_pause_buttons.visible = playing
 	_title.text = "STREET LIGHTS" if not playing else "ONE MORE GAME"
 	_menu_subtitle.text = "Summer of '98  •  Maplewood Heights" if not playing else "The daylight clock keeps running."
+	_host_copy.visible = playing and not _host_info.is_empty()
+	_refresh_voice_ui()
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
 func enter_game() -> void:
@@ -124,12 +161,67 @@ func reset_to_title() -> void:
 	_game_ui.hide()
 	_result_overlay.hide()
 	_feedback.hide()
+	_blind_overlay.hide()
+	_host_info = ""
+	_host_port = 0
+	_host_copy.hide()
 	_last_finished_day = -1
 	show_menu()
 
 func set_network_status(message: String) -> void:
 	if is_instance_valid(_menu_status):
 		_menu_status.text = message
+
+func set_host_address(value: String, port: int) -> void:
+	# The join form accepts a bare address and a separate port.
+	_host_info = value if not value.is_empty() and port > 0 else ""
+	_host_port = port if not _host_info.is_empty() else 0
+	if is_instance_valid(_host_copy):
+		_host_copy.text = "COPY HOST IP   %s   •   UDP %d" % [_host_info, _host_port]
+		_host_copy.visible = playing and not _host_info.is_empty()
+
+func setup_voice(voice_node: Node) -> void:
+	_voice = voice_node
+	_refresh_voice_ui()
+
+func _refresh_voice_ui() -> void:
+	if not is_instance_valid(_voice_panel):
+		return
+	var connected: bool = playing and is_instance_valid(_voice) and _voice.is_session_active()
+	_voice_panel.visible = connected
+	_voice_indicator.visible = connected
+	if not connected:
+		_voice_peer_signature = ""
+		return
+	var enabled: bool = _voice.is_enabled()
+	_voice_toggle.set_pressed_no_signal(enabled)
+	var status: String = _voice.get_status()
+	_voice_status.text = status
+	_voice_indicator.text = "VOICE  •  " + status
+	_voice_indicator.add_theme_color_override("font_color", TEAL if _voice.is_transmitting() else MUTED)
+	_mute_panel.visible = enabled
+	if enabled and _menu_overlay.visible:
+		_refresh_mutes()
+
+func _refresh_mutes() -> void:
+	var peers: Dictionary = _voice.list_available_peers()
+	var signature := str(peers)
+	if signature == _voice_peer_signature:
+		return
+	_voice_peer_signature = signature
+	for child in _mute_list.get_children():
+		_mute_list.remove_child(child)
+		child.queue_free()
+	for peer_id in peers:
+		var id := int(peer_id)
+		var mute := CheckButton.new()
+		mute.text = "Mute " + str(peers[peer_id])
+		mute.set_pressed_no_signal(_voice.is_peer_muted(id))
+		mute.add_theme_font_size_override("font_size", 13)
+		mute.toggled.connect(func(value: bool): _voice.set_peer_muted(id, value))
+		_mute_list.add_child(mute)
+	if peers.is_empty():
+		_label(_mute_list, "No other players in the lobby.", 13, MUTED)
 
 func set_lobby_info(message: String) -> void:
 	if is_instance_valid(_lobby_label):
@@ -149,6 +241,7 @@ func _build() -> void:
 	_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_build_game_ui()
+	_build_blind_overlay()
 	_build_menu()
 	_build_results()
 
@@ -182,6 +275,8 @@ func _build_game_ui() -> void:
 	_label(score_box, "NEIGHBORHOOD CHALLENGE", 13, GOLD)
 	_team = _label(score_box, "0 / 12 TOYS SAVED", 21, CREAM)
 	_personal = _label(score_box, "0 carried  ·  0 Street Cred", 15, MUTED)
+	_activity_status = _label(score_box, "", 14, GOLD)
+	_activity_status.hide()
 	_ignore_mouse(score_card)
 	var crosshair := _label(_game_ui, "·", 34, Color("#fffbebe0"))
 	crosshair.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
@@ -215,7 +310,13 @@ func _build_game_ui() -> void:
 	_feedback.add_theme_constant_override("shadow_offset_y", 2)
 	_feedback.hide()
 	_feedback.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var controls := _label(_game_ui, "WASD  Move  •  R  Flop  •  Esc  Menu", 13, CREAM)
+	_voice_indicator = _label(_game_ui, "VOICE OFF", 13, MUTED)
+	_voice_indicator.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
+	_voice_indicator.offset_left = 18
+	_voice_indicator.offset_top = -53
+	_voice_indicator.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_voice_indicator.hide()
+	var controls := _label(_game_ui, "WASD  Move  •  E  Shove  •  Q  Tag  •  R  Flop  •  Esc  Menu", 13, CREAM)
 	controls.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
 	controls.offset_left = 18
 	controls.offset_top = -32
@@ -223,18 +324,40 @@ func _build_game_ui() -> void:
 	controls.add_theme_constant_override("shadow_offset_y", 2)
 	controls.mouse_filter = Control.MOUSE_FILTER_IGNORE
 
+func _build_blind_overlay() -> void:
+	_blind_overlay = ColorRect.new()
+	_blind_overlay.color = Color("#172321")
+	_blind_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(_blind_overlay)
+	_blind_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var center := VBoxContainer.new()
+	_blind_overlay.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	center.offset_left = -270
+	center.offset_right = 270
+	center.offset_top = -120
+	center.offset_bottom = 120
+	center.alignment = BoxContainer.ALIGNMENT_CENTER
+	_label(center, "HIDE & SEEK", 22, TEAL, true)
+	_label(center, "YOU'RE IT. NO PEEKING!", 32, GOLD, true)
+	_blind_counter = _label(center, "12", 76, CREAM, true)
+	_label(center, "Your friends are finding their hiding spots...", 17, MUTED, true)
+	_ignore_mouse(center)
+	_blind_overlay.hide()
+
 func _build_menu() -> void:
 	_menu_overlay = ColorRect.new()
 	_menu_overlay.color = Color("#1b2928ba")
 	_root.add_child(_menu_overlay)
 	_menu_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	var panel := _panel(_menu_overlay, Color("#1b2928f7"), 25)
+	var panel := _panel(_menu_overlay, Color("#1b2928f7"), 20)
 	panel.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	panel.grow_vertical = Control.GROW_DIRECTION_BOTH
 	panel.offset_left = -252
 	panel.offset_right = 252
 	panel.offset_top = -305
 	panel.offset_bottom = 305
-	var content := _column(panel, 9)
+	var content := _column(panel, 7)
 	_label(content, "SUMMER '98", 16, TEAL)
 	_title = _label(content, "STREET LIGHTS", 43, GOLD)
 	_menu_subtitle = _label(content, "Maplewood Heights", 17, MUTED)
@@ -273,10 +396,40 @@ func _build_menu() -> void:
 	quit.pressed.connect(func(): get_tree().quit())
 	_label(_start_buttons, "Host or join on the same network. Internet play may require port forwarding.", 13, MUTED).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_pause_buttons = VBoxContainer.new()
-	_pause_buttons.add_theme_constant_override("separation", 10)
+	_pause_buttons.add_theme_constant_override("separation", 8)
 	content.add_child(_pause_buttons)
 	var resume := _button(_pause_buttons, "KEEP PLAYING", GOLD, INK)
 	resume.pressed.connect(func(): resume_requested.emit())
+	_host_copy = _button(_pause_buttons, "COPY HOST ADDRESS", TEAL, INK)
+	_host_copy.pressed.connect(func():
+		if not _host_info.is_empty():
+			DisplayServer.clipboard_set(_host_info)
+			set_network_status("Copied host IP %s  •  Share UDP port %d" % [_host_info, _host_port])
+	)
+	_host_copy.hide()
+	_voice_panel = VBoxContainer.new()
+	_voice_panel.add_theme_constant_override("separation", 3)
+	_pause_buttons.add_child(_voice_panel)
+	_voice_toggle = CheckButton.new()
+	_voice_toggle.text = "Enable proximity voice (experimental)"
+	_voice_toggle.add_theme_font_size_override("font_size", 15)
+	_voice_toggle.toggled.connect(func(value: bool):
+		if is_instance_valid(_voice) and _voice.is_session_active():
+			_voice.set_enabled(value)
+			_voice_peer_signature = ""
+			_refresh_voice_ui()
+	)
+	_voice_panel.add_child(_voice_toggle)
+	_voice_status = _label(_voice_panel, "Voice off", 13, TEAL)
+	_label(_voice_panel, "Hold V to talk  •  Nearby players  •  No recordings", 13, MUTED).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_mute_panel = ScrollContainer.new()
+	_mute_panel.custom_minimum_size.y = 75
+	_mute_panel.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_voice_panel.add_child(_mute_panel)
+	_mute_list = VBoxContainer.new()
+	_mute_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mute_panel.add_child(_mute_list)
+	_voice_panel.hide()
 	var leave := _button(_pause_buttons, "LEAVE SESSION", Color("#394f4a"), CREAM)
 	leave.pressed.connect(func(): leave_requested.emit())
 	_separator(content)
@@ -285,7 +438,8 @@ func _build_menu() -> void:
 	_menu_status = _label(content, "", 14, CORAL)
 	_menu_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_label(content, "CONTROLS", 13, GOLD)
-	var ctrl := _label(content, "WASD Move  ·  Mouse Look  ·  Shift Sprint  ·  Space Jump\nCtrl Crouch  ·  Mouse buttons Grab  ·  F Throw  ·  R Flop", 13, MUTED)
+	var ctrl := _label(content, "WASD Move  ·  Mouse Look  ·  Shift Sprint  ·  Space Jump\nCtrl Crouch  ·  Mouse Grab  ·  F Throw  ·  E Shove
+Q Tag  ·  R Flop  ·  V Talk (if enabled)", 13, MUTED)
 	ctrl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
 func _build_results() -> void:
@@ -341,6 +495,8 @@ func _show_results() -> void:
 		"Challenge complete!" if success else "Half the toys are still missing...",
 		round_system.banked_total, round_system.team_target, home_count, entries.size()
 	]
+	if round_system.hide_started:
+		_result_summary.text += "\nHide & Seek: " + round_system.hide_outcome
 	for child in _result_rows.get_children():
 		_result_rows.remove_child(child)
 		child.queue_free()
@@ -356,7 +512,12 @@ func _show_results() -> void:
 		details.add_theme_constant_override("separation", 2)
 		row.add_child(details)
 		_label(details, str(entry.get("name", "Neighbor")), 18, CREAM)
-		_label(details, round_system.get_award(entry), 13, TEAL if bool(entry.get("home", false)) else CORAL)
+		var award: String = round_system.get_award(entry)
+		if int(entry.get("tags", 0)) > 0:
+			award += "   •   %d tagged" % int(entry["tags"])
+		elif int(entry.get("survived", 0)) > 0:
+			award += "   •   Stayed hidden"
+		_label(details, award, 13, TEAL if bool(entry.get("home", false)) else CORAL)
 		_label(row, "%d pts" % int(entry.get("score", 0)), 18, GOLD)
 	_next_day.disabled = not round_system.is_host()
 	_next_day.text = "ANOTHER SUMMER DAY" if round_system.is_host() else "WAITING FOR HOST"

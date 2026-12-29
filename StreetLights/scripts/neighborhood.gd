@@ -13,6 +13,8 @@ const GRASS_ALT := "91ad72"
 const CONCRETE := "c6bca8"
 const MAP_HALF_X := 47.0
 const MAP_HALF_Z := 35.0
+const TRAMPOLINE_CENTER := Vector3(4.3, 0.42, -12.5)
+const TRAMPOLINE_RADIUS := 1.5
 
 var _materials: Dictionary = {}
 var _built: bool = false
@@ -37,6 +39,7 @@ func build() -> void:
 	_park(-1.0)
 	_alleys()
 	_street_furniture()
+	_comedy_and_hiding()
 	_boundary()
 	_batch_static_visuals()
 	set_evening(0.0)
@@ -59,6 +62,22 @@ func get_home_radius() -> float:
 
 func get_stash() -> Vector3:
 	return Vector3(0, 0.05, -17.0)
+
+
+func get_seek_start() -> Vector3:
+	return Vector3(0, 0.05, 10.4)
+
+
+func get_bounce_impulse(feet: Vector3, vertical_velocity: float) -> float:
+	# The player motor calls this after landing on a floor, not during ascent.
+	if not feet.is_finite() or not is_finite(vertical_velocity) or vertical_velocity >= -1.2:
+		return 0.0
+	if feet.y < 0.28 or feet.y > 0.80:
+		return 0.0
+	var offset := Vector2(feet.x - TRAMPOLINE_CENTER.x, feet.z - TRAMPOLINE_CENTER.z)
+	if offset.length_squared() > 1.35 * 1.35:
+		return 0.0
+	return clampf(8.8 + absf(vertical_velocity) * 0.25, 8.8, 12.5)
 
 
 func get_token_positions() -> Array[Vector3]:
@@ -643,6 +662,130 @@ func _street_sign(at: Vector3, content: String) -> void:
 	_box(signpost, Vector3(1.8, 0.32, 0.075), Vector3(0, 2.25, 0), "597a70")
 	_label(signpost, Vector3(0, 2.25, 0.045), content + "  DR.", 0.005)
 	_label(signpost, Vector3(0, 2.25, -0.045), content + "  DR.", 0.005).rotation_degrees.y = 180
+
+
+func _comedy_and_hiding() -> void:
+	_trampoline()
+	_cardboard_fort(Vector3(-22.0, 0, 15.5), 180.0, "FortCardboardNorth")
+	_cardboard_fort(Vector3(24.7, 0, -15.8), 0.0, "FortCardboardSouth")
+	_play_tunnel(Vector3(-2.9, 0, 26.3))
+	_hedge(Vector3(-39.7, 0, 14.5), 90.0)
+	_hedge(Vector3(40.0, 0, -14.6), 90.0)
+	_fence_bridge(22.0, 18.5)
+	_fence_bridge(-26.0, -18.5)
+	_rolling_tire(Vector3(6.5, 0, 12.9), "PlaygroundSpareTire")
+	_rolling_tire(Vector3(-37.2, 0, -10.4), "GarageSpareTire")
+
+
+func _trampoline() -> void:
+	var tramp := Node3D.new()
+	tramp.name = "Trampoline"
+	add_child(tramp)
+	tramp.position = Vector3(TRAMPOLINE_CENTER.x, 0, TRAMPOLINE_CENTER.z)
+	var deck := _cylinder(tramp, Vector3(0, 0.35, 0), 0.14, TRAMPOLINE_RADIUS, TRAMPOLINE_RADIUS, "4a5566", true) as StaticBody3D
+	var spring_material := PhysicsMaterial.new()
+	spring_material.bounce = 0.95
+	spring_material.friction = 0.68
+	spring_material.absorbent = false
+	deck.physics_material_override = spring_material
+	for n in range(24):
+		var angle: float = TAU * float(n) / 24.0
+		_box(tramp, Vector3(0.40, 0.11, 0.19), Vector3(cos(angle) * 1.42, 0.39, sin(angle) * 1.42), "8cabaf" if n % 2 == 0 else "6b9ca4", false, Vector3(0, -rad_to_deg(angle) - 90, 0))
+	for n in range(6):
+		var angle: float = TAU * n / 6.0
+		_cylinder(tramp, Vector3(cos(angle) * 1.16, 0.16, sin(angle) * 1.16), 0.32, 0.07, 0.08, "aab4af")
+	_box(tramp, Vector3(0.92, 0.12, 0.82), Vector3(0, 0.06, 1.72), "909f9d", true)
+	_box(tramp, Vector3(0.92, 0.23, 0.58), Vector3(0, 0.115, 1.50), "788f90", true)
+	# Physical pad is the only launch zone; this poleside sign does not block LOS.
+	_box(tramp, Vector3(0.09, 1.1, 0.09), Vector3(1.9, 0.55, 0), "a09576")
+	_label(tramp, Vector3(1.9, 1.25, 0), "BOUNCE!", 0.005, true)
+
+
+func _cardboard_fort(at: Vector3, yaw: float, name_of_fort: String) -> void:
+	var fort := Node3D.new()
+	fort.name = name_of_fort
+	add_child(fort)
+	fort.position = at
+	fort.rotation_degrees.y = yaw
+	# Open-ended crouch hideout. Interior width 1.74m, clearance 1.14m.
+	_box(fort, Vector3(2.04, 1.38, 0.11), Vector3(0, 0.69, -1.15), "b8956c", true)
+	for sx in [-1.0, 1.0]:
+		_box(fort, Vector3(0.13, 1.38, 2.28), Vector3(sx * 0.96, 0.69, 0), "c6a477", true)
+		_box(fort, Vector3(0.04, 1.36, 2.30), Vector3(sx * 1.04, 0.68, 0), "c6a477")
+		_box(fort, Vector3(0.095, 0.86, 0.95), Vector3(sx * 1.02, 0.77, -0.30), "ae8057", false)
+	_box(fort, Vector3(2.19, 0.10, 2.49), Vector3(0, 1.19, 0), "d2b68d", true)
+	_box(fort, Vector3(0.19, 0.025, 2.42), Vector3(0, 1.25, 0), "a38661")
+	_box(fort, Vector3(2.14, 0.028, 0.20), Vector3(0, 1.25, -0.10), "a38661")
+	_box(fort, Vector3(2.0, 0.20, 0.11), Vector3(0, 1.28, 1.17), "bd986a")
+	_label(fort, Vector3(0, 1.33, 1.235), "SECRET BASE", 0.0045)
+	# Scattered marker-color stripes evoke a homemade cardboard hideout.
+	_box(fort, Vector3(0.56, 0.10, 0.015), Vector3(-0.55, 0.54, -1.213), "a6645d", false, Vector3(0, 0, 15))
+	_box(fort, Vector3(0.44, 0.10, 0.015), Vector3(0.40, 0.83, -1.213), "69888d", false, Vector3(0, 0, -12))
+
+
+func _play_tunnel(at: Vector3) -> void:
+	var tunnel := Node3D.new()
+	tunnel.name = "PlaygroundTunnel"
+	add_child(tunnel)
+	tunnel.position = at
+	# Open on both ends and wide enough for the crouched capsule.
+	for side in [-1.0, 1.0]:
+		_box(tunnel, Vector3(0.15, 1.29, 2.84), Vector3(side * 0.74, 0.645, 0), "dbad55", true)
+	_box(tunnel, Vector3(1.63, 0.16, 2.92), Vector3(0, 1.23, 0), "d6a54f", true)
+	for z in [-1.32, -0.64, 0, 0.64, 1.32]:
+		_box(tunnel, Vector3(1.74, 0.11, 0.12), Vector3(0, 1.34, z), "6e979e")
+		for sx in [-1.0, 1.0]:
+			_box(tunnel, Vector3(0.12, 1.32, 0.12), Vector3(sx * 0.84, 0.65, z), "6e979e")
+
+
+func _hedge(at: Vector3, yaw: float) -> void:
+	var hedge := Node3D.new()
+	add_child(hedge)
+	hedge.position = at
+	hedge.rotation_degrees.y = yaw
+	# Deliberate solid hiding cover; collider stays under the rounded foliage.
+	_box(hedge, Vector3(3.3, 1.48, 0.92), Vector3(0, 0.74, 0), "648452", true)
+	for i in range(6):
+		_sphere(hedge, Vector3(-1.38 + i * 0.55, 1.38, 0), 0.58, ["7b9a5c", "6e9057"][i % 2], Vector3(1.0, 0.74, 0.91))
+
+
+func _fence_bridge(x: float, z: float) -> void:
+	# A two-way shortcut over a real fence, slope under 25 degrees.
+	var bridge := Node3D.new()
+	add_child(bridge)
+	bridge.position = Vector3(x, 0, z)
+	var rise := 1.16
+	var run := 2.70
+	var pitch := rad_to_deg(atan2(rise, run))
+	var ramp_len := sqrt(rise * rise + run * run)
+	_box(bridge, Vector3(0.68, 0.12, 1.55), Vector3(0, 1.10, 0), "a7855d", true)
+	for side in [-1.0, 1.0]:
+		_box(bridge, Vector3(ramp_len, 0.13, 1.48), Vector3(side * (0.34 + run * 0.5), rise / 2.0, 0), "c4a57c", true, Vector3(0, 0, -side * pitch))
+		for n in range(6):
+			var fraction: float = float(n + 1) / 7.0
+			_box(bridge, Vector3(0.055, 0.018, 1.43), Vector3(side * (0.34 + run * fraction), rise * (1.0 - fraction) + 0.075, 0), "aa8c64", false, Vector3(0, 0, -side * pitch))
+
+
+func _rolling_tire(at: Vector3, name_of_prop: String) -> void:
+	var shape := CylinderShape3D.new()
+	shape.radius = 0.50
+	shape.height = 0.28
+	var body := _rigid(name_of_prop, at + Vector3(0, 0.54, 0), shape, 2.1)
+	body.rotation_degrees.z = 90.0
+	body.physics_material_override.friction = 0.82
+	body.physics_material_override.bounce = 0.38
+	var tire_mesh := TorusMesh.new()
+	tire_mesh.inner_radius = 0.27
+	tire_mesh.outer_radius = 0.50
+	tire_mesh.rings = 12
+	tire_mesh.ring_segments = 16
+	var tire := MeshInstance3D.new()
+	tire.mesh = tire_mesh
+	tire.material_override = _material("454a4b")
+	body.add_child(tire)
+	for n in range(12):
+		var angle: float = TAU * n / 12.0
+		_box(body, Vector3(0.18, 0.14, 0.10), Vector3(cos(angle) * 0.45, 0, sin(angle) * 0.45), "575b58", false, Vector3(0, -rad_to_deg(angle) - 90, 0))
 
 
 func _boundary() -> void:

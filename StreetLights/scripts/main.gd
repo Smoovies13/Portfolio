@@ -1,6 +1,6 @@
 extends Node3D
 ## Owns the common scene tree, connection lifecycle, pose relay, and host-side prop grabs.
-## Sprint 1 is a private direct-IP prototype, not a secure public-lobby implementation.
+## Sprint 2 is a private direct-IP prototype, not a secure public-lobby implementation.
 
 const PlayerScene := preload("res://scripts/player.gd")
 const Neighborhood := preload("res://scripts/neighborhood.gd")
@@ -13,6 +13,7 @@ const PROP_INTERVAL := 0.10
 var world
 var round_system
 var hud
+var voice
 var players_root: Node3D
 var menu_camera: Camera3D
 var roster: Dictionary = {}
@@ -31,6 +32,12 @@ var _qa_elapsed := 0.0
 var _qa_peak := 0
 var _qa_pose_seen := false
 var _qa_moved := false
+var _qa_contact_done := false
+var _dns_id := -1
+var _dns_host := ""
+var _dns_port := 0
+var _contact_cooldowns: Dictionary = {}
+var _victim_cooldowns: Dictionary = {}
 
 func _ready() -> void:
 	_bind_inputs()
@@ -50,6 +57,14 @@ func _ready() -> void:
 	hud.name = "HUD"
 	add_child(hud)
 	hud.setup(round_system)
+	if ResourceLoader.exists("res://scripts/proximity_voice.gd"):
+		var VoiceScript = load("res://scripts/proximity_voice.gd")
+		voice = VoiceScript.new()
+		voice.name = "ProximityVoice"
+		add_child(voice)
+		voice.setup(players_root)
+		if hud.has_method("setup_voice"):
+			hud.call("setup_voice",voice)
 	hud.host_requested.connect(_host)
 	hud.join_requested.connect(_join)
 	hud.solo_requested.connect(_solo)
@@ -80,10 +95,18 @@ func _ready() -> void:
 		_host.call_deferred(24569)
 	elif "--qa-client" in arguments:
 		_qa_mode = "client"
-		_join.call_deferred("127.0.0.1",24569)
+		_join.call_deferred("127.0.0.1:24569",24560)
+	elif "--qa-hide-host" in arguments:
+		_qa_mode = "hide_host"
+		round_system.hide_start_fraction = 0.0
+		round_system.hide_grace_seconds = 1.0
+		_host.call_deferred(24570)
+	elif "--qa-hide-client" in arguments:
+		_qa_mode = "hide_client"
+		_join.call_deferred("127.0.0.1",24570)
 
 func _bind_inputs() -> void:
-	var actions := {"move_forward":KEY_W,"move_back":KEY_S,"move_left":KEY_A,"move_right":KEY_D,"sprint":KEY_SHIFT,"jump":KEY_SPACE,"crouch":KEY_CTRL,"throw_prop":KEY_F,"flop":KEY_R}
+	var actions := {"move_forward":KEY_W,"move_back":KEY_S,"move_left":KEY_A,"move_right":KEY_D,"sprint":KEY_SHIFT,"jump":KEY_SPACE,"crouch":KEY_CTRL,"throw_prop":KEY_F,"flop":KEY_R,"shove_player":KEY_E,"tag_player":KEY_Q,"voice_ptt":KEY_V}
 	for action: String in actions:
 		if not InputMap.has_action(action):
 			InputMap.add_action(action)
@@ -93,6 +116,10 @@ func _bind_inputs() -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
 	if not _playing:
+		return
+	if event.is_action_pressed("tag_player") and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and round_system.has_method("request_tag"):
+		round_system.request_tag()
+		get_viewport().set_input_as_handled()
 		return
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
 		if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
@@ -104,13 +131,20 @@ func _unhandled_input(event: InputEvent) -> void:
 
 func _physics_process(delta: float) -> void:
 	if _connecting:
+		_poll_dns()
 		_connection_elapsed += delta
 		if _connection_elapsed > 14.0:
 			_return_to_menu("Connection timed out. Check the host address, UDP port, firewall, and whether the host is still in the lobby.")
 	if _playing:
 		var local = players.get(_local_id())
 		if local != null:
-			local.controls_enabled = Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+			var seeker_blind: bool = bool(round_system.call("local_seeker_blind")) if round_system.has_method("local_seeker_blind") else false
+			local.controls_enabled = Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and not seeker_blind
+			if is_instance_valid(voice):
+				voice.set_input_allowed(local.controls_enabled)
+			for id in players:
+				var role: String = str(round_system.call("player_role",id)) if round_system.has_method("player_role") else ""
+				players[id].set_name_tag_visible(role != "hider" or not round_system.hide_active())
 			if _networked:
 				_pose_elapsed += delta
 				if _pose_elapsed >= POSE_INTERVAL:
@@ -118,6 +152,7 @@ func _physics_process(delta: float) -> void:
 					_send_pose(local)
 		if not _networked or multiplayer.is_server():
 			_update_grabs()
+			_update_contact_cooldowns(delta)
 			if _networked:
 				_prop_elapsed += delta
 				if _prop_elapsed >= PROP_INTERVAL:
@@ -158,26 +193,85 @@ func _host(port: int) -> void:
 	round_system.start_day()
 	_enter_game("Hosting · UDP %d · %s" % [port,_lan_address()])
 	hud.set_network_status("Host ready. LAN friends can join with %s and UDP port %d." % [_lan_address(),port])
+	if hud.has_method("set_host_address"):
+		hud.call("set_host_address",_lan_address(),port)
 
 func _join(address: String, port: int) -> void:
 	if _playing or _connecting:
 		return
 	var host := address.strip_edges()
+	# Host-copy text can be pasted directly: IPv4/DNS:port or [IPv6]:port.
+	if host.begins_with("["):
+		var bracket := host.find("]")
+		if bracket > 1:
+			var suffix := host.substr(bracket+1)
+			if suffix.begins_with(":") and suffix.substr(1).is_valid_int():
+				port = int(suffix.substr(1))
+				host = host.substr(1,bracket-1)
+			elif suffix.is_empty():
+				host = host.substr(1,bracket-1)
+	elif host.count(":") == 1 and not host.contains("://"):
+		var pieces := host.split(":",false)
+		if pieces.size() == 2 and pieces[1].is_valid_int():
+			host = pieces[0]
+			port = int(pieces[1])
 	if port < 1 or port > 65535:
 		hud.set_network_status("Enter a valid UDP port (1–65535).")
 		return
-	if host.is_empty() or host.contains("://") or host.contains("/") or host.contains(" "):
-		hud.set_network_status("Enter a bare IP address or hostname; do not include http:// or a port.")
+	if host.is_empty() or host.contains("://") or host.contains("/") or host.contains(" ") or (host.contains(":") and not host.is_valid_ip_address()):
+		hud.set_network_status("Enter a bare IP/hostname or paste the copied host:port address.")
 		return
-	var resolved := host
-	if not host.is_valid_ip_address():
-		resolved = IP.resolve_hostname(host, IP.TYPE_ANY)
+	if host.is_valid_ip_address():
+		_open_client(host,host,port)
+		return
+	var numeric_dotted := RegEx.new()
+	numeric_dotted.compile("^[0-9.]+$")
+	if numeric_dotted.search(host) != null:
+		hud.set_network_status("That IP address is invalid. Check its four numeric groups.")
+		return
+	var hostname_pattern := RegEx.new()
+	hostname_pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$")
+	if hostname_pattern.search(host) == null:
+		hud.set_network_status("That hostname is not valid. Use a bare IP address or DNS name.")
+		return
+	_dns_id = IP.resolve_hostname_queue_item(host,IP.TYPE_ANY)
+	if _dns_id < 0:
+		hud.set_network_status("Cannot start hostname lookup. Check the address or use an IP.")
+		return
+	_dns_host = host
+	_dns_port = port
+	_connecting = true
+	_connection_elapsed = 0.0
+	hud.set_network_status("Looking up "+host+"…")
+
+func _poll_dns() -> void:
+	if _dns_id < 0:
+		return
+	var status := IP.get_resolve_item_status(_dns_id)
+	if status == IP.RESOLVER_STATUS_WAITING:
+		return
+	var resolved := IP.get_resolve_item_address(_dns_id) if status == IP.RESOLVER_STATUS_DONE else ""
+	var host := _dns_host
+	var port := _dns_port
+	_cancel_dns()
 	if resolved.is_empty() or not resolved.is_valid_ip_address():
+		_connecting = false
 		hud.set_network_status("Could not resolve that address. Check the host IP or hostname.")
 		return
+	_open_client(resolved,host,port)
+
+func _cancel_dns() -> void:
+	if _dns_id >= 0:
+		IP.erase_resolve_item(_dns_id)
+	_dns_id = -1
+	_dns_host = ""
+	_dns_port = 0
+
+func _open_client(resolved: String, host: String, port: int) -> void:
 	var peer := ENetMultiplayerPeer.new()
 	var err := peer.create_client(resolved, port)
 	if err != OK:
+		_connecting = false
 		hud.set_network_status("Could not open connection: %s." % error_string(err))
 		return
 	_networked = true
@@ -190,7 +284,12 @@ func _join(address: String, port: int) -> void:
 func _lan_address() -> String:
 	var best := "127.0.0.1"
 	for address: String in IP.get_local_addresses():
-		if address.begins_with("192.168.") or address.begins_with("10.") or address.begins_with("172."):
+		var private_172 := false
+		if address.begins_with("172.") and not address.contains(":"):
+			var parts := address.split(".")
+			if parts.size() == 4:
+				private_172 = int(parts[1]) >= 16 and int(parts[1]) <= 31
+		if address.begins_with("192.168.") or address.begins_with("10.") or private_172:
 			return address
 		if not address.contains(":") and not address.begins_with("127.") and not address.begins_with("169.254."):
 			best = address
@@ -199,6 +298,8 @@ func _lan_address() -> String:
 func _enter_game(info: String) -> void:
 	_playing = true
 	_connecting = false
+	if is_instance_valid(voice):
+		voice.set_session_active(_networked)
 	hud.set_lobby_info(info)
 	hud.enter_game()
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -221,6 +322,11 @@ func _return_to_menu(message: String) -> void:
 	_playing = false
 	_connecting = false
 	_networked = false
+	_cancel_dns()
+	if is_instance_valid(voice):
+		voice.set_session_active(false)
+	_contact_cooldowns.clear()
+	_victim_cooldowns.clear()
 	_clear_grabs()
 	if multiplayer.multiplayer_peer != null:
 		multiplayer.multiplayer_peer.close()
@@ -232,6 +338,8 @@ func _return_to_menu(message: String) -> void:
 	menu_camera.current = true
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	hud.reset_to_title()
+	if hud.has_method("set_host_address"):
+		hud.call("set_host_address","",0)
 	hud.set_network_status(message)
 
 func _restart() -> void:
@@ -253,6 +361,8 @@ func _reset_remote_scene() -> void:
 
 func _reset_scene_players() -> void:
 	_clear_grabs()
+	_contact_cooldowns.clear()
+	_victim_cooldowns.clear()
 	for id in players:
 		var p = players[id]
 		p.teleport(world.get_spawn(p.slot))
@@ -294,6 +404,8 @@ func _on_peer_disconnected(id: int) -> void:
 	if not _networked or not multiplayer.is_server():
 		return
 	_release_for_peer(id)
+	_contact_cooldowns.erase(id)
+	_victim_cooldowns.erase(id)
 	var next_roster := roster.duplicate()
 	next_roster.erase(id)
 	_apply_roster(next_roster)
@@ -323,11 +435,13 @@ func _apply_roster(new_roster: Dictionary) -> void:
 		p.slot = int(roster[id])
 		p.display_name = "Kid %02d" % (p.slot+1)
 		p.is_local = int(id) == _local_id()
+		p.world_map = world
 		p.position = world.get_spawn(p.slot)
 		p.rotation.y = PI if p.position.z < 0.0 else 0.0
 		p.grab_requested.connect(_local_grab)
 		p.release_requested.connect(_local_release)
 		p.throw_requested.connect(_local_throw)
+		p.player_contact_requested.connect(_local_player_contact)
 		players_root.add_child(p)
 		players[id] = p
 
@@ -340,28 +454,30 @@ func _clear_players() -> void:
 
 func _send_pose(p) -> void:
 	if multiplayer.is_server():
-		_receive_pose.rpc(1,p.global_position,p.rotation.y,p.network_pitch,p.velocity,p.hands,p.visual_flop,p.ragdoll_count)
+		_receive_pose.rpc(1,p.global_position,p.rotation.y,p.network_pitch,p.velocity,p.hands,p.visual_flop,p.ragdoll_count,p.crouched_pose)
 	else:
-		_submit_pose.rpc_id(1,p.global_position,p.rotation.y,p.network_pitch,p.velocity,p.hands,p.visual_flop,p.ragdoll_count)
+		_submit_pose.rpc_id(1,p.global_position,p.rotation.y,p.network_pitch,p.velocity,p.hands,p.visual_flop,p.ragdoll_count,p.crouched_pose)
 
 @rpc("any_peer","call_remote","unreliable_ordered",1)
-func _submit_pose(pos: Vector3, yaw: float, pitch: float, vel: Vector3, hands: int, flop: float, count: int) -> void:
+func _submit_pose(pos: Vector3, yaw: float, pitch: float, vel: Vector3, hands: int, flop: float, count: int, crouch: bool) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not players.has(id) or not pos.is_finite() or not vel.is_finite() or not is_finite(yaw) or not is_finite(pitch):
+	if round_system.has_method("is_seeker_locked") and bool(round_system.call("is_seeker_locked",id)):
+		return
+	if not players.has(id) or not pos.is_finite() or not vel.is_finite() or not is_finite(yaw) or not is_finite(pitch) or not is_finite(flop):
 		return
 	if absf(pos.x) > 55.0 or absf(pos.z) > 45.0 or pos.y > 25.0 or pos.y < -10.0:
 		return
 	pitch = clampf(pitch,-1.43,1.43)
 	vel = vel.limit_length(35.0)
-	players[id].apply_remote(pos,yaw,pitch,vel,hands,flop,count)
-	_receive_pose.rpc(id,pos,yaw,pitch,vel,hands,flop,count)
+	players[id].apply_remote(pos,yaw,pitch,vel,hands,flop,count,crouch)
+	_receive_pose.rpc(id,pos,yaw,pitch,vel,hands,flop,count,crouch)
 
 @rpc("authority","call_remote","unreliable_ordered",1)
-func _receive_pose(id: int, pos: Vector3, yaw: float, pitch: float, vel: Vector3, hands: int, flop: float, count: int) -> void:
+func _receive_pose(id: int, pos: Vector3, yaw: float, pitch: float, vel: Vector3, hands: int, flop: float, count: int, crouch: bool) -> void:
 	if players.has(id) and id != _local_id():
-		players[id].apply_remote(pos,yaw,pitch,vel,hands,flop,count)
+		players[id].apply_remote(pos,yaw,pitch,vel,hands,flop,count,crouch)
 
 func _cache_props() -> void:
 	for prop in get_tree().get_nodes_in_group("grab_prop"):
@@ -422,6 +538,8 @@ func _take_grab(id: int, hand: int, path: String) -> void:
 	if hand < 0 or hand > 1 or not players.has(id) or not _props.has(path):
 		return
 	var p = players[id]
+	if p.is_flopping() or (round_system.has_method("is_seeker_locked") and round_system.is_seeker_locked(id)):
+		return
 	var prop: RigidBody3D = _props[path]
 	if p.global_position.distance_to(prop.global_position) > 3.25:
 		return
@@ -475,6 +593,86 @@ func _update_grabs() -> void:
 		prop.apply_central_force(force)
 		prop.sleeping = false
 
+func _local_player_contact(target_id: int, tug: bool) -> void:
+	if _networked and not multiplayer.is_server():
+		_submit_player_contact.rpc_id(1,target_id,tug)
+	else:
+		_try_player_contact(_local_id(),target_id,tug)
+
+@rpc("any_peer","call_remote","reliable")
+func _submit_player_contact(target_id: int, tug: bool) -> void:
+	if multiplayer.is_server():
+		_try_player_contact(multiplayer.get_remote_sender_id(),target_id,tug)
+
+func _update_contact_cooldowns(delta: float) -> void:
+	for table in [_contact_cooldowns,_victim_cooldowns]:
+		for id in table.keys():
+			table[id] = float(table[id])-delta
+			if float(table[id]) <= 0.0:
+				table.erase(id)
+
+func _try_player_contact(actor_id: int, requested_id: int, tug: bool) -> bool:
+	if not _playing or not players.has(actor_id) or _contact_cooldowns.has(actor_id):
+		return false
+	if round_system.has_method("is_seeker_locked") and round_system.is_seeker_locked(actor_id):
+		return false
+	var actor = players[actor_id]
+	if actor.is_flopping():
+		return false
+	var eye: Vector3 = actor.global_position + Vector3.UP*(1.0 if actor.crouched_pose else 1.48)
+	var facing: Vector3 = actor.aim_direction()
+	var best_target := 0
+	var best_metric := 10.0
+	for id: int in players:
+		if id == actor_id or (requested_id != 0 and id != requested_id) or _victim_cooldowns.has(id):
+			continue
+		if round_system.has_method("is_seeker_locked") and round_system.is_seeker_locked(id):
+			continue
+		var victim = players[id]
+		if victim.is_flopping():
+			continue
+		var torso: Vector3 = victim.global_position+Vector3.UP*(.75 if victim.crouched_pose else 1.05)
+		var offset := torso-eye
+		var distance := offset.length()
+		if distance > 2.65 or distance < .15 or facing.dot(offset.normalized()) < .55:
+			continue
+		var ray := PhysicsRayQueryParameters3D.create(eye,torso,1,[actor.get_rid(),victim.get_rid()])
+		if not get_world_3d().direct_space_state.intersect_ray(ray).is_empty():
+			continue
+		var metric := distance + (1.0-facing.dot(offset.normalized()))
+		if metric < best_metric:
+			best_target = id
+			best_metric = metric
+	if best_target == 0:
+		return false
+	var target = players[best_target]
+	var away: Vector3 = target.global_position-actor.global_position
+	away.y = 0.0
+	if away.length_squared()<.01:
+		away = -actor.global_basis.z
+	away = away.normalized()
+	var impulse := away*(-3.5 if tug else 5.0)+Vector3.UP*(.60 if tug else 1.1)
+	_contact_cooldowns[actor_id] = 1.30
+	_victim_cooldowns[best_target] = 2.5
+	_release_for_peer(best_target)
+	_apply_contact_reaction(best_target,impulse,1.18)
+	if _networked:
+		_receive_contact_reaction.rpc(best_target,impulse,1.18)
+	return true
+
+func _apply_contact_reaction(target_id: int, impulse: Vector3, duration: float) -> void:
+	if not players.has(target_id):
+		return
+	var victim = players[target_id]
+	if victim.is_local:
+		victim.start_stumble(duration,impulse)
+	else:
+		victim.preview_flop(impulse,duration)
+
+@rpc("authority","call_remote","reliable")
+func _receive_contact_reaction(target_id: int, impulse: Vector3, duration: float) -> void:
+	_apply_contact_reaction(target_id,impulse,duration)
+
 func _send_props() -> void:
 	var poses := {}
 	for path in _props:
@@ -491,26 +689,34 @@ func _receive_props(poses: Dictionary) -> void:
 func _qa_tick(delta: float) -> void:
 	_qa_elapsed += delta
 	_qa_peak = maxi(_qa_peak,players.size())
-	if _qa_mode == "client" and _playing and _qa_elapsed > 2.0 and not _qa_moved:
+	if _qa_mode in ["client","hide_client"] and _playing and _qa_elapsed > 2.0 and not _qa_moved:
 		var local = players.get(_local_id())
 		if local != null:
-			local.teleport(world.get_spawn(local.slot) + Vector3(1.4,0.05,0.0))
+			local.teleport(world.get_spawn(0) + Vector3(0.0,0.05,1.65))
 			_qa_moved = true
 	if _qa_mode == "host":
 		for id in players:
 			if id != 1:
 				var remote = players[id]
 				var spawn: Vector3 = world.get_spawn(remote.slot)
-				if absf(remote.global_position.x-spawn.x) > 0.8:
+				if remote.global_position.distance_to(spawn) > 0.8:
 					_qa_pose_seen = true
-	if _qa_elapsed < (8.0 if _qa_mode == "host" else 5.0):
+					if not _qa_contact_done:
+						_qa_contact_done = _try_player_contact(1,id,false)
+	if _qa_mode == "hide_host" and _playing and round_system.hide_state == "seeking":
+		round_system.request_tag()
+	if _qa_elapsed < (8.0 if _qa_mode in ["host","hide_host"] else 5.0):
 		return
 	var required := 1 if _qa_mode == "solo" else 2
 	var ok: bool = _playing and _qa_peak >= required and players.has(_local_id()) and round_system.active
 	if _qa_mode == "host":
-		ok = ok and _qa_pose_seen
+		ok = ok and _qa_pose_seen and _qa_contact_done
 	elif _qa_mode == "client":
-		ok = ok and _qa_moved and players.size() == 2
-	print("STREET_LIGHTS_QA mode=",_qa_mode," players=",players.size()," peak=",_qa_peak," local=",_local_id()," props=",_props.size()," pose_seen=",_qa_pose_seen," pass=",ok)
+		ok = ok and _qa_moved and players.size() == 2 and players[_local_id()].ragdoll_count > 0
+	elif _qa_mode == "hide_host":
+		ok = ok and round_system.hide_started and round_system.hide_state == "complete" and int(round_system.get_local_record().get("seek_win",0)) > 0
+	elif _qa_mode == "hide_client":
+		ok = ok and round_system.hide_started and round_system.hide_state == "complete" and round_system.local_role() == "found"
+	print("STREET_LIGHTS_QA mode=",_qa_mode," players=",players.size()," peak=",_qa_peak," local=",_local_id()," props=",_props.size()," pose_seen=",_qa_pose_seen," contact=",_qa_contact_done," hide=",round_system.hide_state," role=",round_system.local_role()," pass=",ok)
 	_qa_mode = ""
 	get_tree().quit(0 if ok else 1)

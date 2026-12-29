@@ -1,10 +1,12 @@
 extends CharacterBody3D
-## First-person controller: predictable capsule motor with a playful, spring-driven visual body.
-## Remote avatars follow network targets; gameplay never relies on the visual limbs' positions.
+## Predictable capsule locomotion and a real jointed passive ragdoll fallback.
+## Upright limbs use spring animation; the rigid bodies take over temporarily on a flop.
+const PhysicalFlop := preload("res://scripts/physical_flop.gd")
 
 signal grab_requested(hand: int, prop: RigidBody3D)
 signal release_requested(hand: int)
 signal throw_requested(hand: int)
+signal player_contact_requested(target_id: int, tug: bool)
 
 const WALK := 5.2
 const SPRINT := 8.0
@@ -21,6 +23,14 @@ var network_pitch: float = 0.0
 var visual_flop: float = 0.0
 var ragdoll_count: int = 0
 var hands: int = 0
+var world_map: Node3D
+var _physical_ragdoll = null
+var _recovery_cooldown := 0.0
+var _rag_safe_position := Vector3.ZERO
+var _last_ground_pos := Vector3.ZERO
+var _name_tag: Label3D
+var crouched_pose := false
+var _remote_rag_linger := 0.0
 var _target_pos: Vector3
 var _target_yaw: float
 var _target_pitch: float
@@ -50,6 +60,7 @@ var _pants: StandardMaterial3D
 var _shoe_material: StandardMaterial3D
 
 func _ready() -> void:
+	add_to_group("street_player")
 	collision_layer = 2
 	collision_mask = 1 if is_local else 0
 	_capsule = CapsuleShape3D.new()
@@ -74,6 +85,7 @@ func _ready() -> void:
 		_camera.current = true
 		_look.add_child(_camera)
 	_build_avatar()
+	_last_ground_pos = global_position
 
 func _unhandled_input(event: InputEvent) -> void:
 	if not is_local or not controls_enabled:
@@ -82,7 +94,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		rotation.y -= event.relative.x * 0.0024
 		network_pitch = clampf(network_pitch - event.relative.y * 0.0024, -MAX_PITCH, MAX_PITCH)
 		_look.rotation.x = network_pitch
-	elif event is InputEventMouseButton:
+	elif event is InputEventMouseButton and not is_flopping():
 		var hand: int = -1
 		if event.button_index == MOUSE_BUTTON_LEFT:
 			hand = 0
@@ -96,20 +108,41 @@ func _unhandled_input(event: InputEvent) -> void:
 		else:
 			hands &= ~(1 << hand)
 			release_requested.emit(hand)
-	if event.is_action_pressed("throw_prop"):
+	if event.is_action_pressed("throw_prop") and not is_flopping():
 		for hand in range(2):
 			if (hands & (1 << hand)) != 0:
 				throw_requested.emit(hand)
 		hands = 0
 	if event.is_action_pressed("flop"):
-		start_stumble(0.85)
+		start_stumble(1.15, aim_direction()*2.3)
+	if event.is_action_pressed("shove_player") and not is_flopping():
+		player_contact_requested.emit(0, false)
 
 func _physics_process(delta: float) -> void:
+	_recovery_cooldown = move_toward(_recovery_cooldown,0.0,delta)
 	if is_local:
-		_move_local(delta)
+		if is_flopping():
+			_tick_physical_flop(delta)
+		else:
+			_move_local(delta)
 	else:
 		_animate_remote(delta)
-	_animate_body(delta)
+		if is_flopping():
+			_remote_rag_linger -= delta
+			var anchor: Vector3 = _physical_ragdoll.anchor_position()
+			if anchor.distance_to(global_position) > 2.5:
+				_physical_ragdoll.shift_world(global_position+Vector3.UP*.65-anchor)
+			if _remote_rag_linger <= 0.0 and visual_flop < .35:
+				_end_physical_flop(false)
+	if not is_flopping():
+		_animate_body(delta)
+
+func is_flopping() -> bool:
+	return is_instance_valid(_physical_ragdoll)
+
+func set_name_tag_visible(value: bool) -> void:
+	if is_instance_valid(_name_tag):
+		_name_tag.visible = value
 
 func _move_local(delta: float) -> void:
 	if not controls_enabled and hands != 0:
@@ -124,6 +157,7 @@ func _move_local(delta: float) -> void:
 		direction = Input.get_vector("move_left", "move_right", "move_forward", "move_back")
 		crouched = Input.is_action_pressed("crouch")
 		sprinting = Input.is_action_pressed("sprint")
+	crouched_pose = crouched
 	var desired_height := 1.03 if crouched else 1.55
 	_capsule.height = move_toward(_capsule.height, desired_height, delta * 3.0)
 	_collider.position.y = _capsule.height * 0.5
@@ -132,10 +166,7 @@ func _move_local(delta: float) -> void:
 	var desired := global_transform.basis * Vector3(direction.x, 0.0, direction.y)
 	if desired.length_squared() > 1.0:
 		desired = desired.normalized()
-	if _stumble > 0.0:
-		_stumble = move_toward(_stumble, 0.0, delta)
-		desired *= 0.18
-	visual_flop = lerpf(visual_flop, 1.0 if _stumble > 0.0 else 0.0, clampf(delta * 11.0, 0.0, 1.0))
+	visual_flop = lerpf(visual_flop, 0.0, clampf(delta * 11.0, 0.0, 1.0))
 	var acceleration := 27.0 if grounded else 9.0
 	velocity.x = move_toward(velocity.x, desired.x * target_speed, acceleration * delta)
 	velocity.z = move_toward(velocity.z, desired.z * target_speed, acceleration * delta)
@@ -143,7 +174,7 @@ func _move_local(delta: float) -> void:
 		velocity.y -= 15.0 * delta
 	elif controls_enabled and Input.is_action_just_pressed("jump") and not crouched and _stumble <= 0:
 		velocity.y = JUMP
-	else:
+	elif velocity.y <= 0.0:
 		velocity.y = -0.35
 	_previous_velocity = velocity
 	move_and_slide()
@@ -153,28 +184,119 @@ func _move_local(delta: float) -> void:
 	if _stumble <= 0.0 and sprinting and horizontal_before > 6.5 and horizontal_after < 2.0:
 		for i in range(get_slide_collision_count()):
 			if absf(get_slide_collision(i).get_normal().y) < 0.40:
-				start_stumble(0.62)
+				start_stumble(1.05, _previous_velocity * .45)
 				break
-	if not _previous_grounded and is_on_floor() and _previous_velocity.y < -10.5:
-		start_stumble(0.72)
+	if not _previous_grounded and is_on_floor():
+		var bounce := 0.0
+		if is_instance_valid(world_map) and world_map.has_method("get_bounce_impulse"):
+			bounce = float(world_map.call("get_bounce_impulse",global_position,_previous_velocity.y))
+		if bounce > 0.0:
+			velocity.y = bounce
+			# move_and_slide removes downward velocity on contact; launching off
+			# the surface next frame must not be overwritten by the grounded motor.
+			global_position.y += .065
+		elif _previous_velocity.y < -10.5:
+			start_stumble(1.10, Vector3(velocity.x,0,velocity.z))
+	if is_on_floor() and not is_flopping():
+		_last_ground_pos = global_position
+
 	_previous_grounded = is_on_floor()
 	if global_position.y < -10.0:
 		global_position = Vector3(0.0, 2.0, 0.0)
 		velocity = Vector3.ZERO
 
-func start_stumble(duration: float) -> void:
-	if _stumble <= 0.05:
-		ragdoll_count += 1
-	_stumble = maxf(duration, _stumble)
+func start_stumble(duration: float, impact: Vector3 = Vector3.ZERO) -> void:
+	if not is_local or is_flopping() or _recovery_cooldown > 0:
+		return
+	ragdoll_count += 1
+	_stumble = clampf(duration, .65, 1.65)
 	visual_flop = 1.0
+	_rag_safe_position = _last_ground_pos
+	for h in range(2):
+		release_requested.emit(h)
+	hands = 0
+	_begin_physical_flop((velocity+impact).limit_length(12.0))
+	collision_mask = 0
+	collision_layer = 0
+
+func preview_flop(impact: Vector3 = Vector3.ZERO, duration: float = 1.0) -> void:
+	if is_local or is_flopping():
+		return
+	_remote_rag_linger = clampf(duration,.65,1.65)
+	visual_flop = 1.0
+	_begin_physical_flop((velocity+impact).limit_length(12.0))
+
+func _begin_physical_flop(impact: Vector3) -> void:
+	_body.hide()
+	_physical_ragdoll = PhysicalFlop.new()
+	_physical_ragdoll.name = "PhysicalFlop"
+	add_child(_physical_ragdoll)
+	_physical_ragdoll.build(global_position,global_basis,impact,is_local,_shirt,_skin,_pants,_shoe_material)
+
+func _tick_physical_flop(delta: float) -> void:
+	_stumble -= delta
+	var anchor: Vector3 = _physical_ragdoll.anchor_position()
+	var anchor_vel: Vector3 = _physical_ragdoll.anchor_velocity()
+	if not anchor.is_finite() or global_position.distance_to(anchor)>7.0:
+		_stumble = 0.0
+	else:
+		var target := anchor-Vector3.UP*.43
+		global_position = global_position.lerp(target,clampf(delta*10.0,0.0,1.0))
+		velocity = anchor_vel.limit_length(12)
+	_look.position.y = lerpf(_look.position.y, .87, clampf(delta*7.0,0.0,1.0))
+	if _stumble <= 0.0:
+		_end_physical_flop(true)
+
+func _recover_position(anchor: Vector3) -> Vector3:
+	if not anchor.is_finite():
+		return _rag_safe_position
+	var state := get_world_3d().direct_space_state
+	var offsets := [Vector3.ZERO,Vector3(.65,0,0),Vector3(-.65,0,0),Vector3(0,0,.65),Vector3(0,0,-.65)]
+	for offset: Vector3 in offsets:
+		var point := anchor+offset
+		var ray := PhysicsRayQueryParameters3D.create(point+Vector3.UP*.65,point-Vector3.UP*2.4,1,[get_rid()])
+		var hit := state.intersect_ray(ray)
+		if hit.is_empty() or hit.normal.y < .55:
+			continue
+		var feet: Vector3 = hit.position + Vector3.UP*.05
+		var shape := CapsuleShape3D.new()
+		shape.height = 1.48
+		shape.radius = .28
+		var query := PhysicsShapeQueryParameters3D.new()
+		query.shape = shape
+		query.collision_mask = 1
+		query.exclude = [get_rid()]
+		query.transform = Transform3D(Basis.IDENTITY,feet+Vector3.UP*.76)
+		if state.intersect_shape(query,1).is_empty():
+			return feet
+	return _rag_safe_position
+
+func _end_physical_flop(recover: bool) -> void:
+	if not is_flopping():
+		return
+	var anchor: Vector3 = _physical_ragdoll.anchor_position()
+	if recover and is_local:
+		global_position = _recover_position(anchor)
+	_physical_ragdoll.queue_free()
+	_physical_ragdoll = null
+	_body.show()
+	_stumble = 0.0
+	visual_flop = 0.0
+	velocity = Vector3.ZERO
+	collision_layer = 2
+	collision_mask = 1 if is_local else 0
+	_recovery_cooldown = .55
 
 func teleport(pos: Vector3) -> void:
+	_end_physical_flop(false)
 	global_position = pos
+	_last_ground_pos = pos
+	_rag_safe_position = pos
 	velocity = Vector3.ZERO
 	_target_pos = pos
 	_has_target = false
 
-func apply_remote(pos: Vector3, yaw: float, pitch: float, vel: Vector3, hand_bits: int, flop: float, count: int) -> void:
+func apply_remote(pos: Vector3, yaw: float, pitch: float, vel: Vector3, hand_bits: int, flop: float, count: int, crouch: bool = false) -> void:
 	if is_local:
 		return
 	if not _has_target or global_position.distance_to(pos) > 10.0:
@@ -187,7 +309,12 @@ func apply_remote(pos: Vector3, yaw: float, pitch: float, vel: Vector3, hand_bit
 	_target_vel = vel
 	hands = hand_bits & 3
 	visual_flop = clampf(flop, 0.0, 1.0)
+	if visual_flop > .65 and not is_flopping():
+		preview_flop(vel, 1.05)
+	elif is_flopping() and visual_flop < .35:
+		_remote_rag_linger = 0.0
 	ragdoll_count = count
+	crouched_pose = crouch
 
 func _animate_remote(delta: float) -> void:
 	if not _has_target:
@@ -201,11 +328,15 @@ func _animate_remote(delta: float) -> void:
 func _try_grab(hand: int) -> void:
 	var origin := _look.global_position
 	var end := origin - _look.global_basis.z * REACH
-	var ray := PhysicsRayQueryParameters3D.create(origin, end, 1, [get_rid()])
+	var ray := PhysicsRayQueryParameters3D.create(origin, end, 3, [get_rid()])
 	var hit := get_world_3d().direct_space_state.intersect_ray(ray)
 	if hit.is_empty():
 		return
-	var prop := hit.get("collider") as RigidBody3D
+	var collider: Object = hit.get("collider")
+	if collider is Node3D and collider.is_in_group("street_player"):
+		player_contact_requested.emit(int(str(collider.name)),true)
+		return
+	var prop := collider as RigidBody3D
 	if prop != null and prop.is_in_group("grab_prop"):
 		grab_requested.emit(hand, prop)
 
@@ -299,6 +430,7 @@ func _build_avatar() -> void:
 		brim.size = Vector3(.36,.045,.34)
 		_mesh(brim,cap,Vector3(0.0,.19,.23),face)
 		var tag := Label3D.new()
+		_name_tag = tag
 		tag.text = display_name
 		tag.position.y = 2.12
 		tag.font_size = 38
@@ -327,7 +459,8 @@ func _animate_body(delta: float) -> void:
 	var flop := visual_flop
 	_body.rotation.z = sin(_phase*.52 + _flail_seed)*.035*drive + sin(_phase*1.45)*.30*flop
 	_body.rotation.x = .08*drive + cos(_phase)*.20*flop
-	_body.position.y = -0.12*flop + sin(_phase*2.0)*.025*drive
+	_body.position.y = -0.12*flop + sin(_phase*2.0)*.025*drive - (.36 if crouched_pose else 0.0)
+	_body.scale.y = lerpf(_body.scale.y,.80 if crouched_pose else 1.0,clampf(delta*10.0,0.0,1.0))
 	for i in range(2):
 		var side := -1.0 if i == 0 else 1.0
 		var phase := _phase + float(i)*PI
